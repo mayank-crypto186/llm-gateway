@@ -4,6 +4,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.providers.base import ProviderError
+from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.schemas import (
     ChatCompletionRequest,
@@ -15,9 +16,10 @@ from app.schemas import (
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.groq = GroqProvider()
+    app.state.providers = {"groq": GroqProvider(), "gemini": GeminiProvider()}
     yield
-    await app.state.groq.aclose()
+    for provider in app.state.providers.values():
+        await provider.aclose()
 
 
 app = FastAPI(title="LLM Gateway", version="0.1.0", lifespan=lifespan)
@@ -31,6 +33,12 @@ async def provider_error_handler(request: Request, exc: ProviderError):
     return JSONResponse(status_code=exc.status_code, content=body.model_dump())
 
 
+def pick_provider(request: Request, model: str):
+    # Temporary rule: gemini* models go to Gemini, everything else to Groq.
+    key = "gemini" if model.lower().startswith("gemini") else "groq"
+    return request.app.state.providers[key]
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
@@ -42,5 +50,4 @@ async def chat_completions(req: ChatCompletionRequest, request: Request):
         raise ProviderError(
             501, "streaming_not_implemented", "Streaming comes on Day 4", False
         )
-    # Hard-wired to Groq for now. Day 3 adds Gemini and the router picks later.
-    return await request.app.state.groq.chat(req)
+    return await pick_provider(request, req.model).chat(req)

@@ -1,0 +1,213 @@
+import time
+import uuid
+
+import httpx
+
+from app.config import settings
+from app.providers.base import Provider, ProviderError
+from app.schemas import (
+    ChatCompletionChunk,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    Choice,
+    ResponseMessage,
+    Usage,
+)
+
+RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
+
+FINISH_REASON_MAP = {
+    "STOP": "stop",
+    "MAX_TOKENS": "length",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+}
+
+
+def _text_of(content) -> str:
+    """OpenAI message content can be a string or a list of parts."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    texts = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "text":
+            texts.append(part.get("text", ""))
+    return "\n".join(texts)
+
+
+def build_payload(req: ChatCompletionRequest) -> dict:
+    """Translate an OpenAI-format request into Gemini's generateContent body."""
+    system_parts = []
+    contents = []
+
+    for m in req.messages:
+        text = _text_of(m.content)
+        if m.role == "system":
+            system_parts.append({"text": text})
+        elif m.role == "assistant":
+            contents.append({"role": "model", "parts": [{"text": text}]})
+        else:
+            # "user", and "tool" (tool calling isn't supported yet) both map to user
+            contents.append({"role": "user", "parts": [{"text": text}]})
+
+    payload: dict = {"contents": contents}
+    if system_parts:
+        payload["systemInstruction"] = {"parts": system_parts}
+
+    gen: dict = {}
+    if req.temperature is not None:
+        gen["temperature"] = req.temperature
+    if req.top_p is not None:
+        gen["topP"] = req.top_p
+    if req.max_tokens is not None:
+        gen["maxOutputTokens"] = req.max_tokens
+    if req.stop is not None:
+        gen["stopSequences"] = [req.stop] if isinstance(req.stop, str) else req.stop
+    if gen:
+        payload["generationConfig"] = gen
+
+    return payload
+
+
+def parse_response(data: dict, model: str) -> ChatCompletionResponse:
+    """Translate a Gemini generateContent response into the OpenAI format."""
+    candidates = data.get("candidates") or []
+    if not candidates:
+        block = (data.get("promptFeedback") or {}).get("blockReason")
+        if block:
+            raise ProviderError(
+                400, "content_blocked", f"Prompt blocked by provider: {block}", False
+            )
+        raise ProviderError(
+            502, "empty_response", "Provider returned no candidates", False
+        )
+
+    cand = candidates[0]
+    parts = (cand.get("content") or {}).get("parts") or []
+    # Skip "thought" parts (the model's reasoning); keep only the answer text.
+    text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+    finish = FINISH_REASON_MAP.get(cand.get("finishReason", "STOP"), "stop")
+
+    meta = data.get("usageMetadata") or {}
+    prompt_tokens = meta.get("promptTokenCount", 0)
+    total_tokens = meta.get("totalTokenCount", prompt_tokens)
+
+    return ChatCompletionResponse(
+        id=f"chatcmpl-{uuid.uuid4().hex}",
+        created=int(time.time()),
+        model=model,
+        choices=[
+            Choice(
+                index=0,
+                message=ResponseMessage(content=text),
+                finish_reason=finish,
+            )
+        ],
+        usage=Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=max(total_tokens - prompt_tokens, 0),
+            total_tokens=total_tokens,
+        ),
+    )
+
+
+class GeminiProvider(Provider):
+    name = "gemini"
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ):
+        self.api_key = api_key or settings.gemini_api_key
+        self.base_url = (base_url or settings.gemini_base_url).rstrip("/")
+        self.client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(90.0, connect=5.0)
+        )
+
+    def _headers(self) -> dict:
+        return {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
+
+    @staticmethod
+    def _to_error(resp: httpx.Response) -> ProviderError:
+        try:
+            body = resp.json()
+            if isinstance(body, list):
+                body = body[0]
+            message = body["error"]["message"]
+        except Exception:
+            message = resp.text[:200] or "Unknown provider error"
+
+        status = resp.status_code
+        # Gemini reports a bad key as a 400, not a 401.
+        if status in (401, 403) or (status == 400 and "api key" in message.lower()):
+            return ProviderError(502, "provider_auth_error", message, False)
+        if status == 429:
+            return ProviderError(429, "provider_rate_limited", message, True)
+        if status >= 500:
+            return ProviderError(502, "provider_error", message, True)
+        return ProviderError(
+            status, "provider_bad_request", message, status in RETRYABLE_STATUS
+        )
+
+    async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
+        if not self.api_key:
+            raise ProviderError(
+                500, "missing_api_key", "GEMINI_API_KEY is not set", False
+            )
+        if req.n != 1:
+            raise ProviderError(
+                400, "unsupported_parameter", "Only n=1 is supported", False
+            )
+
+        model = req.model.removeprefix("models/")
+        url = f"{self.base_url}/models/{model}:generateContent"
+
+        try:
+            resp = await self.client.post(
+                url, json=build_payload(req), headers=self._headers()
+            )
+        except httpx.TimeoutException as e:
+            raise ProviderError(
+                504, "provider_timeout", "Provider request timed out", True
+            ) from e
+        except httpx.RequestError as e:
+            raise ProviderError(
+                502, "provider_unreachable", f"Could not reach provider: {e}", True
+            ) from e
+
+        if resp.status_code != 200:
+            raise self._to_error(resp)
+
+        return parse_response(resp.json(), req.model)
+
+    async def stream(self, req: ChatCompletionRequest):
+        # Implemented on Day 4. The unreachable yield makes this an async generator.
+        raise ProviderError(
+            501, "streaming_not_implemented", "Streaming comes on Day 4", False
+        )
+        yield  # noqa
+
+    async def health(self) -> bool:
+        try:
+            resp = await self.client.get(
+                f"{self.base_url}/models",
+                params={"pageSize": 1},
+                headers=self._headers(),
+                timeout=5.0,
+            )
+            return resp.status_code == 200
+        except httpx.RequestError:
+            return False
+
+    async def aclose(self) -> None:
+        await self.client.aclose()
