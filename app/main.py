@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
+
+from app.auth import ApiKey, require_api_key
 
 from app.db import lifespan as db_lifespan
 from app.errors import register_error_handlers
@@ -68,7 +70,11 @@ async def health():
     "/v1/chat/completions",
     response_model=ChatCompletionResponse,
 )
-async def chat_completions(req: ChatCompletionRequest, request: Request):
+async def chat_completions(
+    req: ChatCompletionRequest,
+    request: Request,
+    _: ApiKey = Depends(require_api_key),
+):
     if req.stream:
         raise ProviderError(
             501,
