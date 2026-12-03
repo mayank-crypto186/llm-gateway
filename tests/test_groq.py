@@ -2,6 +2,7 @@ import httpx
 import pytest
 import respx
 
+from app.config import settings
 from app.providers.base import ProviderError
 from app.providers.groq import GroqProvider
 from app.schemas import ChatCompletionRequest, ChatMessage
@@ -41,6 +42,24 @@ async def test_chat_success():
     resp = await provider.chat(make_req())
     assert resp.choices[0].message.content == "Hello!"
     assert resp.usage.total_tokens == 7
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_missing_api_key_fails_fast(monkeypatch):
+    # Make sure a real key in .env can't leak into this test.
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    route = respx.post(f"{BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=OK_BODY)
+    )
+    provider = GroqProvider(base_url=BASE)
+    with pytest.raises(ProviderError) as exc:
+        await provider.chat(make_req())
+    assert exc.value.status_code == 500
+    assert exc.value.code == "missing_api_key"
+    assert exc.value.retryable is False
+    assert not route.called
     await provider.aclose()
 
 
