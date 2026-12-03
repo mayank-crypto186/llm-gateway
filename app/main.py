@@ -4,7 +4,7 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.auth import ApiKey, require_api_key
-
+from app.streaming import stream_response
 from app.db import lifespan as db_lifespan
 from app.errors import register_error_handlers
 from app.providers.base import ProviderError
@@ -75,12 +75,7 @@ async def chat_completions(
     request: Request,
     _: ApiKey = Depends(require_api_key),
 ):
+    provider = pick_provider(request, req.model)
     if req.stream:
-        raise ProviderError(
-            501,
-            "streaming_not_implemented",
-            "Streaming comes on Day 4",
-            False,
-        )
-
-    return await pick_provider(request, req.model).chat(req)
+        return await stream_response(provider, req)
+    return await provider.chat(req)

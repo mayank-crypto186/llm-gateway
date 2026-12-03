@@ -1,3 +1,4 @@
+import json
 import time
 import uuid
 
@@ -10,7 +11,9 @@ from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     Choice,
+    DeltaMessage,
     ResponseMessage,
+    StreamChoice,
     Usage,
 )
 
@@ -225,11 +228,101 @@ class GeminiProvider(Provider):
         return parse_response(resp.json(), req.model)
 
     async def stream(self, req: ChatCompletionRequest):
-        # Implemented on Day 4. The unreachable yield makes this an async generator.
-        raise ProviderError(
-            501, "streaming_not_implemented", "Streaming comes on Day 4", False
-        )
-        yield  # noqa
+        """Yield OpenAI-format chunks translated from Gemini's SSE stream."""
+        if not self.api_key:
+            raise ProviderError(
+                500, "missing_api_key", "GEMINI_API_KEY is not set", False
+            )
+        if req.n != 1:
+            raise ProviderError(
+                400, "unsupported_parameter", "Only n=1 is supported", False
+            )
+
+        payload = build_payload(req)  # rejects unsupported input before any request
+        model = req.model.removeprefix("models/")
+        url = f"{self.base_url}/models/{model}:streamGenerateContent"
+
+        chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
+        created = int(time.time())
+
+        def make(delta: DeltaMessage, finish: str | None = None) -> ChatCompletionChunk:
+            return ChatCompletionChunk(
+                id=chunk_id,
+                created=created,
+                model=req.model,
+                choices=[StreamChoice(index=0, delta=delta, finish_reason=finish)],
+            )
+
+        started = False
+        finished = False
+        try:
+            async with self.client.stream(
+                "POST",
+                url,
+                params={"alt": "sse"},
+                json=payload,
+                headers=self._headers(),
+            ) as resp:
+                if resp.status_code != 200:
+                    await resp.aread()  # body is needed to build the error
+                    raise self._to_error(resp)
+
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = json.loads(line[5:].strip())
+
+                    candidates = data.get("candidates") or []
+                    if not candidates:
+                        block = (data.get("promptFeedback") or {}).get("blockReason")
+                        if block:
+                            raise ProviderError(
+                                400,
+                                "content_blocked",
+                                f"Prompt blocked by provider: {block}",
+                                False,
+                            )
+                        continue  # e.g. a metadata-only event
+
+                    # The role chunk is sent only once we know there is real
+                    # output, so a blocked prompt still fails with a clean 400.
+                    if not started:
+                        started = True
+                        yield make(DeltaMessage(role="assistant", content=""))
+
+                    cand = candidates[0]
+                    parts = (cand.get("content") or {}).get("parts") or []
+                    text = "".join(
+                        p.get("text", "") for p in parts if not p.get("thought")
+                    )
+                    if text:
+                        yield make(DeltaMessage(content=text))
+
+                    reason = cand.get("finishReason")
+                    if reason:
+                        finished = True
+                        yield make(DeltaMessage(), FINISH_REASON_MAP.get(reason, "stop"))
+
+                if not finished:
+                    raise ProviderError(
+                        502,
+                        "stream_truncated",
+                        "Provider stream ended before completion",
+                        False,
+                    )
+        except httpx.TimeoutException as e:
+            raise ProviderError(
+                504, "provider_timeout", "Provider stream timed out", True
+            ) from e
+        except httpx.RequestError as e:
+            raise ProviderError(
+                502, "provider_unreachable", f"Provider stream failed: {e}", True
+            ) from e
+        except ValueError as e:
+            raise ProviderError(
+                502, "invalid_stream_data", f"Unreadable stream data: {e}", False
+            ) from e
 
     async def health(self) -> bool:
         try:

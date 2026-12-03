@@ -85,11 +85,58 @@ class GroqProvider(Provider):
         return ChatCompletionResponse.model_validate(resp.json())
 
     async def stream(self, req: ChatCompletionRequest):
-        # Implemented on Day 4. The unreachable yield makes this an async generator.
-        raise ProviderError(
-            501, "streaming_not_implemented", "Streaming comes on Day 4", False
-        )
-        yield  # noqa
+        """Yield OpenAI-format chunks from an OpenAI-compatible streaming API."""
+        if not self.api_key:
+            raise ProviderError(
+                500, "missing_api_key", "GROQ_API_KEY is not set", False
+            )
+
+        payload = req.model_dump(exclude_none=True)
+        payload["stream"] = True
+
+        try:
+            # `async with` guarantees the upstream connection is closed when
+            # this generator finishes, fails, or is closed by a disconnect.
+            async with self.client.stream(
+                "POST",
+                f"{self.base_url}/chat/completions",
+                json=payload,
+                headers=self._headers(),
+            ) as resp:
+                if resp.status_code != 200:
+                    await resp.aread()  # body is needed to build the error
+                    raise self._to_error(resp)
+
+                done = False
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        done = True
+                        break
+                    yield ChatCompletionChunk.model_validate_json(data)
+
+                if not done:
+                    raise ProviderError(
+                        502,
+                        "stream_truncated",
+                        "Provider stream ended before completion",
+                        False,
+                    )
+        except httpx.TimeoutException as e:
+            raise ProviderError(
+                504, "provider_timeout", "Provider stream timed out", True
+            ) from e
+        except httpx.RequestError as e:
+            raise ProviderError(
+                502, "provider_unreachable", f"Provider stream failed: {e}", True
+            ) from e
+        except ValueError as e:
+            raise ProviderError(
+                502, "invalid_stream_data", f"Unreadable stream data: {e}", False
+            ) from e
 
     async def health(self) -> bool:
         try:
