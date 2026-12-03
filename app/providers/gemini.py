@@ -26,33 +26,65 @@ FINISH_REASON_MAP = {
     "SPII": "content_filter",
 }
 
+SUPPORTED_ROLES = {"system", "user", "assistant"}
+
 
 def _text_of(content) -> str:
-    """OpenAI message content can be a string or a list of parts."""
+    """Return the text of an OpenAI message content value.
+
+    Accepts a plain string, None, or a list of {"type": "text", "text": "..."}
+    parts. Anything else (images, audio, files, malformed parts) is rejected
+    with a clear error instead of being silently dropped.
+    """
     if content is None:
         return ""
     if isinstance(content, str):
         return content
-    texts = []
-    for part in content:
-        if isinstance(part, dict) and part.get("type") == "text":
-            texts.append(part.get("text", ""))
-    return "\n".join(texts)
+    if isinstance(content, list):
+        texts = []
+        for i, part in enumerate(content):
+            part_type = part.get("type") if isinstance(part, dict) else None
+            if part_type != "text" or not isinstance(part.get("text"), str):
+                raise ProviderError(
+                    400,
+                    "unsupported_content",
+                    f"Content part {i} (type={part_type!r}) is not supported by "
+                    "the Gemini adapter; only text parts are supported",
+                    False,
+                )
+            texts.append(part["text"])
+        return "\n".join(texts)
+    raise ProviderError(
+        400,
+        "unsupported_content",
+        "Message content must be a string or a list of text parts",
+        False,
+    )
 
 
 def build_payload(req: ChatCompletionRequest) -> dict:
-    """Translate an OpenAI-format request into Gemini's generateContent body."""
+    """Translate an OpenAI-format request into Gemini's generateContent body.
+
+    Raises ProviderError(400) for anything that can't be translated faithfully.
+    """
     system_parts = []
     contents = []
 
-    for m in req.messages:
+    for i, m in enumerate(req.messages):
+        if m.role not in SUPPORTED_ROLES:
+            raise ProviderError(
+                400,
+                "unsupported_message_role",
+                f"Message {i} has role {m.role!r}, which is not supported by "
+                "the Gemini adapter (tool messages are not supported yet)",
+                False,
+            )
         text = _text_of(m.content)
         if m.role == "system":
             system_parts.append({"text": text})
         elif m.role == "assistant":
             contents.append({"role": "model", "parts": [{"text": text}]})
         else:
-            # "user", and "tool" (tool calling isn't supported yet) both map to user
             contents.append({"role": "user", "parts": [{"text": text}]})
 
     payload: dict = {"contents": contents}
@@ -128,7 +160,7 @@ class GeminiProvider(Provider):
         self.api_key = api_key or settings.gemini_api_key
         self.base_url = (base_url or settings.gemini_base_url).rstrip("/")
         self.client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(90.0, connect=5.0)
+            timeout=httpx.Timeout(30.0, connect=5.0)
         )
 
     def _headers(self) -> dict:
@@ -169,13 +201,15 @@ class GeminiProvider(Provider):
                 400, "unsupported_parameter", "Only n=1 is supported", False
             )
 
+        # Validate and translate before touching the network, so unsupported
+        # input is rejected with a clear 400 and never reaches the provider.
+        payload = build_payload(req)
+
         model = req.model.removeprefix("models/")
         url = f"{self.base_url}/models/{model}:generateContent"
 
         try:
-            resp = await self.client.post(
-                url, json=build_payload(req), headers=self._headers()
-            )
+            resp = await self.client.post(url, json=payload, headers=self._headers())
         except httpx.TimeoutException as e:
             raise ProviderError(
                 504, "provider_timeout", "Provider request timed out", True
