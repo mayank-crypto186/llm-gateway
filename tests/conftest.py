@@ -1,0 +1,64 @@
+import pytest
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+from app.auth import ApiKey, require_api_key
+from app.errors import register_error_handlers
+from app.middleware import RequestIDMiddleware
+from app.routes_models import router as models_router
+from app.security import generate_api_key, hash_api_key
+
+
+class FakePool:
+    """Mimics the asyncpg pool for the api_keys lookup. Only active keys are returned."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def add_key(self, raw_key, name="test-key", rate_limit_per_min=60, daily_budget_usd=None):
+        self.rows[hash_api_key(raw_key)] = {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "name": name,
+            "rate_limit_per_min": rate_limit_per_min,
+            "daily_budget_usd": daily_budget_usd,
+        }
+
+    async def fetchrow(self, query, key_hash):
+        return self.rows.get(key_hash)
+
+
+@pytest.fixture
+def fake_pool():
+    return FakePool()
+
+
+@pytest.fixture
+def valid_key(fake_pool):
+    key = generate_api_key()
+    fake_pool.add_key(key)
+    return key
+
+
+@pytest.fixture
+def app(fake_pool):
+    app = FastAPI()
+    app.add_middleware(RequestIDMiddleware)
+    register_error_handlers(app)
+    app.include_router(models_router)
+    app.state.db_pool = fake_pool
+
+    @app.get("/whoami")
+    async def whoami(key: ApiKey = Depends(require_api_key)):
+        return {"name": key.name}
+
+    return app
+
+
+@pytest.fixture
+def client(app):
+    return TestClient(app)
+
+
+@pytest.fixture
+def auth_headers(valid_key):
+    return {"Authorization": f"Bearer {valid_key}"}

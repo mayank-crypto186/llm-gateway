@@ -5,6 +5,8 @@ from fastapi.responses import JSONResponse
 
 from app.auth import ApiKey, require_api_key
 from app.streaming import stream_response
+from app.logging_setup import setup_logging
+from app.middleware import RequestIDMiddleware
 from app.db import lifespan as db_lifespan
 from app.errors import register_error_handlers
 from app.providers.base import ProviderError
@@ -35,6 +37,8 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+setup_logging()
+app.add_middleware(RequestIDMiddleware)
 
 register_error_handlers(app)
 app.include_router(models_router)
