@@ -1,0 +1,271 @@
+import json
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+import pytest_asyncio
+import respx
+
+from app.main import app, require_api_key
+from app.providers.gemini import GeminiProvider
+from app.providers.groq import GroqProvider
+
+GROQ_BASE = "https://api.groq.com/openai/v1"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEMINI_PATH = "/v1beta/models/gemini-e2e"
+SSE_HEADERS = {"content-type": "text/event-stream"}
+
+
+# ---------- app/client setup ----------
+@asynccontextmanager
+async def make_client(authenticated: bool):
+    """Run the real app in-process, with providers pointed at mocked upstreams.
+
+    The lifespan (and so the database) is not started; providers are set up
+    directly. When `authenticated` is True the API-key check is bypassed,
+    since key validation is covered by the auth tests.
+    """
+    app.state.providers = {
+        "groq": GroqProvider(api_key="test-groq-key", base_url=GROQ_BASE),
+        "gemini": GeminiProvider(api_key="test-gemini-key", base_url=GEMINI_BASE),
+    }
+    if authenticated:
+        app.dependency_overrides[require_api_key] = lambda: object()
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+        for provider in app.state.providers.values():
+            await provider.aclose()
+
+
+@pytest_asyncio.fixture
+async def client():
+    async with make_client(authenticated=True) as c:
+        yield c
+
+
+@pytest_asyncio.fixture
+async def anon_client():
+    async with make_client(authenticated=False) as c:
+        yield c
+
+
+# ---------- upstream payload helpers ----------
+def messages(text: str = "hi") -> list[dict]:
+    return [{"role": "user", "content": text}]
+
+
+def gemini_chat_body(text: str = "Hello!") -> dict:
+    return {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": text}]},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 7,
+        },
+    }
+
+
+def gemini_event(text=None, finish=None) -> str:
+    cand = {}
+    if text is not None:
+        cand["content"] = {"role": "model", "parts": [{"text": text}]}
+    if finish:
+        cand["finishReason"] = finish
+    return json.dumps({"candidates": [cand]})
+
+
+def groq_chat_body(text: str = "Hello from Groq!") -> dict:
+    return {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "llama-e2e",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
+    }
+
+
+def groq_event(content=None, finish=None) -> str:
+    delta = {} if content is None else {"content": content}
+    return json.dumps(
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "llama-e2e",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+    )
+
+
+def sse_body(*events: str) -> bytes:
+    return "".join(f"data: {e}\n\n" for e in events).encode()
+
+
+def parse_sse(text: str) -> list[str]:
+    return [b[len("data: "):] for b in text.split("\n\n") if b.startswith("data: ")]
+
+
+def stream_text(events: list[str]) -> str:
+    out = ""
+    for e in events:
+        if e == "[DONE]":
+            continue
+        for choice in json.loads(e).get("choices", []):
+            out += choice["delta"].get("content") or ""
+    return out
+
+
+# ---------- auth ----------
+@pytest.mark.asyncio
+async def test_chat_requires_api_key(anon_client):
+    resp = await anon_client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 401
+    assert resp.json()["error"]["code"] == "missing_api_key"
+
+
+# ---------- non-streaming, routed by model name ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_non_streaming_routes_to_gemini(client):
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["object"] == "chat.completion"
+    assert data["choices"][0]["message"]["content"] == "Hello!"
+    assert data["choices"][0]["finish_reason"] == "stop"
+    assert data["usage"]["total_tokens"] == 7
+    assert route.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_non_streaming_routes_to_groq(client):
+    route = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "llama-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "Hello from Groq!"
+    assert route.called
+
+
+# ---------- streaming ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_streaming_gemini_end_to_end(client):
+    body = sse_body(gemini_event("Hel"), gemini_event("lo", "STOP"))
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = parse_sse(resp.text)
+    assert events[-1] == "[DONE]"
+    assert stream_text(events) == "Hello"
+    last_chunk = json.loads(events[-2])
+    assert last_chunk["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_streaming_groq_end_to_end(client):
+    body = sse_body(
+        groq_event("Hel"), groq_event("lo"), groq_event(None, "stop"), "[DONE]"
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "llama-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    events = parse_sse(resp.text)
+    assert events[-1] == "[DONE]"
+    assert stream_text(events) == "Hello"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_that_ends_early_reports_error_without_done(client):
+    # Provider sends some text, then closes without a finish reason.
+    body = sse_body(gemini_event("Hel"))
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200  # headers were already sent
+    events = parse_sse(resp.text)
+    assert "[DONE]" not in events
+    assert json.loads(events[-1])["error"]["code"] == "stream_truncated"
+
+
+# ---------- errors ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_provider_503_before_stream_returns_json_error(client):
+    err = {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}}
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(503, json=err)
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 502
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.json()["error"]["code"] == "provider_error"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_message_role_returns_400(client):
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "gemini-e2e",
+            "messages": [{"role": "tool", "content": "x"}],
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "unsupported_message_role"
+
+
+@pytest.mark.asyncio
+async def test_missing_model_is_rejected(client):
+    resp = await client.post("/v1/chat/completions", json={"messages": messages()})
+    # Person B's error handlers may map validation errors to 400 or 422.
+    assert resp.status_code in (400, 422)
