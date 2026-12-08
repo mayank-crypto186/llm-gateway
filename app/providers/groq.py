@@ -1,14 +1,19 @@
 import httpx
 
 from app.config import settings
-from app.providers.base import Provider, ProviderError
+from app.providers.base import (
+    Provider,
+    ProviderError,
+    error_from_httpx,
+    error_from_status,
+    extract_error_message,
+    make_timeout,
+)
 from app.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
-
-RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
 
 
 class GroqProvider(Provider):
@@ -22,10 +27,8 @@ class GroqProvider(Provider):
     ):
         self.api_key = api_key or settings.groq_api_key
         self.base_url = (base_url or settings.groq_base_url).rstrip("/")
-        # One shared client = connection reuse. Proper timeouts come in Week 2 Day 1.
-        self.client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, connect=5.0)
-        )
+        # One shared client = connection reuse. Timeouts come from settings.
+        self.client = client or httpx.AsyncClient(timeout=make_timeout())
 
     def _headers(self) -> dict:
         return {
@@ -33,30 +36,10 @@ class GroqProvider(Provider):
             "Content-Type": "application/json",
         }
 
-    @staticmethod
-    def _to_error(resp: httpx.Response) -> ProviderError:
-        """Translate an HTTP error from the provider into the gateway's normalized error."""
-        try:
-            message = resp.json()["error"]["message"]
-        except Exception:
-            message = resp.text[:200] or "Unknown provider error"
-
-        status = resp.status_code
-        retryable = status in RETRYABLE_STATUS
-
-        if status in (401, 403):
-            # Our provider key is bad. That's not the client's fault.
-            return ProviderError(502, "provider_auth_error", message, False)
-        if status >= 500:
-            return ProviderError(502, "provider_error", message, True)
-        if status == 429:
-            return ProviderError(429, "provider_rate_limited", message, True)
-        return ProviderError(status, "provider_bad_request", message, retryable)
-
     async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
         if not self.api_key:
             raise ProviderError(
-                500, "missing_api_key", "GROQ_API_KEY is not set", False
+                500, "missing_api_key", "GROQ_API_KEY is not set", False, self.name
             )
 
         payload = req.model_dump(exclude_none=True)
@@ -68,17 +51,13 @@ class GroqProvider(Provider):
                 json=payload,
                 headers=self._headers(),
             )
-        except httpx.TimeoutException as e:
-            raise ProviderError(
-                504, "provider_timeout", "Provider request timed out", True
-            ) from e
         except httpx.RequestError as e:
-            raise ProviderError(
-                502, "provider_unreachable", f"Could not reach provider: {e}", True
-            ) from e
+            raise error_from_httpx(self.name, e) from e
 
         if resp.status_code != 200:
-            raise self._to_error(resp)
+            raise error_from_status(
+                self.name, resp.status_code, extract_error_message(resp)
+            )
 
         # OpenAI-compatible providers already return the OpenAI format;
         # extra fields are ignored by the Pydantic model.
@@ -88,7 +67,7 @@ class GroqProvider(Provider):
         """Yield OpenAI-format chunks from an OpenAI-compatible streaming API."""
         if not self.api_key:
             raise ProviderError(
-                500, "missing_api_key", "GROQ_API_KEY is not set", False
+                500, "missing_api_key", "GROQ_API_KEY is not set", False, self.name
             )
 
         payload = req.model_dump(exclude_none=True)
@@ -102,10 +81,13 @@ class GroqProvider(Provider):
                 f"{self.base_url}/chat/completions",
                 json=payload,
                 headers=self._headers(),
+                timeout=make_timeout(settings.provider_stream_read_timeout),
             ) as resp:
                 if resp.status_code != 200:
                     await resp.aread()  # body is needed to build the error
-                    raise self._to_error(resp)
+                    raise error_from_status(
+                        self.name, resp.status_code, extract_error_message(resp)
+                    )
 
                 done = False
                 async for line in resp.aiter_lines():
@@ -124,18 +106,17 @@ class GroqProvider(Provider):
                         "stream_truncated",
                         "Provider stream ended before completion",
                         False,
+                        self.name,
                     )
-        except httpx.TimeoutException as e:
-            raise ProviderError(
-                504, "provider_timeout", "Provider stream timed out", True
-            ) from e
         except httpx.RequestError as e:
-            raise ProviderError(
-                502, "provider_unreachable", f"Provider stream failed: {e}", True
-            ) from e
+            raise error_from_httpx(self.name, e) from e
         except ValueError as e:
             raise ProviderError(
-                502, "invalid_stream_data", f"Unreadable stream data: {e}", False
+                502,
+                "invalid_stream_data",
+                f"Unreadable stream data: {e}",
+                False,
+                self.name,
             ) from e
 
     async def health(self) -> bool:

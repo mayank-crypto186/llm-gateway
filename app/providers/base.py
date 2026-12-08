@@ -1,18 +1,48 @@
 from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
+import httpx
+
+from app.config import settings
 from app.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
 
+RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
+
+
+def make_timeout(read: float | None = None) -> httpx.Timeout:
+    """Build an httpx timeout from settings.
+
+    `read` overrides the read timeout (used for streaming). Note that httpx's
+    read timeout limits each wait for data, not the total request time.
+    """
+    return httpx.Timeout(
+        connect=settings.provider_connect_timeout,
+        read=read if read is not None else settings.provider_read_timeout,
+        write=settings.provider_write_timeout,
+        pool=settings.provider_pool_timeout,
+    )
+
+
+def error_type(status_code: int, code: str) -> str:
+    """Map a gateway error to an OpenAI-style error type."""
+    if code == "provider_rate_limited":
+        return "rate_limit_error"
+    if code == "provider_timeout":
+        return "timeout_error"
+    if 400 <= status_code < 500:
+        return "invalid_request_error"
+    return "api_error"
+
 
 class ProviderError(Exception):
     """Normalized error raised by every provider adapter.
 
     Adapters translate provider-specific failures into this one type so the
-    retry, fallback and circuit-breaker logic (Week 2) can treat them uniformly.
+    retry, fallback and circuit-breaker logic can treat them uniformly.
     """
 
     def __init__(
@@ -21,12 +51,82 @@ class ProviderError(Exception):
         code: str,
         message: str,
         retryable: bool = False,
+        provider: str | None = None,
+        upstream_status: int | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.provider = provider
+        self.upstream_status = upstream_status  # status the provider returned, if any
+
+    @property
+    def type(self) -> str:
+        return error_type(self.status_code, self.code)
+
+    def to_dict(self) -> dict:
+        """The standard error body sent to clients."""
+        error = {"message": self.message, "type": self.type, "code": self.code}
+        if self.provider:
+            error["provider"] = self.provider
+        return {"error": error}
+
+
+def extract_error_message(resp: httpx.Response) -> str:
+    """Pull a readable message out of a provider's error response."""
+    try:
+        body = resp.json()
+        if isinstance(body, list):
+            body = body[0]
+        return str(body["error"]["message"])[:500]
+    except Exception:
+        return resp.text[:200] or "Unknown provider error"
+
+
+def error_from_status(provider: str, status: int, message: str) -> ProviderError:
+    """Normalize a provider's HTTP error status into a ProviderError."""
+    if status in (401, 403):
+        # Our provider key is bad. That is not the client's fault.
+        return ProviderError(502, "provider_auth_error", message, False, provider, status)
+    if status in (408, 504):
+        return ProviderError(504, "provider_timeout", message, True, provider, status)
+    if status == 429:
+        return ProviderError(429, "provider_rate_limited", message, True, provider, status)
+    if status >= 500:
+        return ProviderError(502, "provider_error", message, True, provider, status)
+    return ProviderError(
+        status,
+        "provider_bad_request",
+        message,
+        status in RETRYABLE_STATUS,
+        provider,
+        status,
+    )
+
+
+def error_from_httpx(provider: str, exc: httpx.RequestError) -> ProviderError:
+    """Normalize a network-level failure (timeouts, connection errors)."""
+    if isinstance(exc, httpx.TimeoutException):
+        if isinstance(exc, httpx.ConnectTimeout):
+            phase = "connecting to"
+        elif isinstance(exc, httpx.ReadTimeout):
+            phase = "waiting for a response from"
+        elif isinstance(exc, httpx.WriteTimeout):
+            phase = "sending the request to"
+        else:  # PoolTimeout
+            phase = "getting a connection for"
+        return ProviderError(
+            504, "provider_timeout", f"Timed out {phase} {provider}", True, provider
+        )
+    return ProviderError(
+        502,
+        "provider_unreachable",
+        f"Could not reach {provider} ({type(exc).__name__})",
+        True,
+        provider,
+    )
 
 
 class Provider(ABC):

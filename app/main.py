@@ -46,18 +46,10 @@ app.include_router(models_router)
 
 @app.exception_handler(ProviderError)
 async def provider_error_handler(request: Request, exc: ProviderError):
-    body = ErrorResponse(
-        error=ErrorBody(
-            message=exc.message,
-            type="provider_error",
-            code=exc.code,
-        )
-    )
     return JSONResponse(
         status_code=exc.status_code,
-        content=body.model_dump(),
+        content=exc.to_dict(),
     )
-
 
 def pick_provider(request: Request, model: str):
     # Temporary rule: gemini* models go to Gemini, everything else to Groq.
