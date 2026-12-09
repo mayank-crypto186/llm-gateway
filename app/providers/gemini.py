@@ -5,7 +5,14 @@ import uuid
 import httpx
 
 from app.config import settings
-from app.providers.base import Provider, ProviderError
+from app.providers.base import (
+    Provider,
+    ProviderError,
+    error_from_httpx,
+    error_from_status,
+    extract_error_message,
+    make_timeout,
+)
 from app.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -16,8 +23,6 @@ from app.schemas import (
     StreamChoice,
     Usage,
 )
-
-RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
 
 FINISH_REASON_MAP = {
     "STOP": "stop",
@@ -54,6 +59,7 @@ def _text_of(content) -> str:
                     f"Content part {i} (type={part_type!r}) is not supported by "
                     "the Gemini adapter; only text parts are supported",
                     False,
+                    provider="gemini",
                 )
             texts.append(part["text"])
         return "\n".join(texts)
@@ -62,6 +68,7 @@ def _text_of(content) -> str:
         "unsupported_content",
         "Message content must be a string or a list of text parts",
         False,
+        provider="gemini",
     )
 
 
@@ -81,6 +88,7 @@ def build_payload(req: ChatCompletionRequest) -> dict:
                 f"Message {i} has role {m.role!r}, which is not supported by "
                 "the Gemini adapter (tool messages are not supported yet)",
                 False,
+                provider="gemini",
             )
         text = _text_of(m.content)
         if m.role == "system":
@@ -116,10 +124,18 @@ def parse_response(data: dict, model: str) -> ChatCompletionResponse:
         block = (data.get("promptFeedback") or {}).get("blockReason")
         if block:
             raise ProviderError(
-                400, "content_blocked", f"Prompt blocked by provider: {block}", False
+                400,
+                "content_blocked",
+                f"Prompt blocked by provider: {block}",
+                False,
+                provider="gemini",
             )
         raise ProviderError(
-            502, "empty_response", "Provider returned no candidates", False
+            502,
+            "empty_response",
+            "Provider returned no candidates",
+            False,
+            provider="gemini",
         )
 
     cand = candidates[0]
@@ -162,9 +178,7 @@ class GeminiProvider(Provider):
     ):
         self.api_key = api_key or settings.gemini_api_key
         self.base_url = (base_url or settings.gemini_base_url).rstrip("/")
-        self.client = client or httpx.AsyncClient(
-            timeout=httpx.Timeout(30.0, connect=5.0)
-        )
+        self.client = client or httpx.AsyncClient(timeout=make_timeout())
 
     def _headers(self) -> dict:
         return {
@@ -172,36 +186,23 @@ class GeminiProvider(Provider):
             "Content-Type": "application/json",
         }
 
-    @staticmethod
-    def _to_error(resp: httpx.Response) -> ProviderError:
-        try:
-            body = resp.json()
-            if isinstance(body, list):
-                body = body[0]
-            message = body["error"]["message"]
-        except Exception:
-            message = resp.text[:200] or "Unknown provider error"
-
-        status = resp.status_code
+    def _to_error(self, resp: httpx.Response) -> ProviderError:
+        message = extract_error_message(resp)
         # Gemini reports a bad key as a 400, not a 401.
-        if status in (401, 403) or (status == 400 and "api key" in message.lower()):
-            return ProviderError(502, "provider_auth_error", message, False)
-        if status == 429:
-            return ProviderError(429, "provider_rate_limited", message, True)
-        if status >= 500:
-            return ProviderError(502, "provider_error", message, True)
-        return ProviderError(
-            status, "provider_bad_request", message, status in RETRYABLE_STATUS
-        )
+        if resp.status_code == 400 and "api key" in message.lower():
+            return ProviderError(
+                502, "provider_auth_error", message, False, self.name, 400
+            )
+        return error_from_status(self.name, resp.status_code, message)
 
     async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
         if not self.api_key:
             raise ProviderError(
-                500, "missing_api_key", "GEMINI_API_KEY is not set", False
+                500, "missing_api_key", "GEMINI_API_KEY is not set", False, self.name
             )
         if req.n != 1:
             raise ProviderError(
-                400, "unsupported_parameter", "Only n=1 is supported", False
+                400, "unsupported_parameter", "Only n=1 is supported", False, self.name
             )
 
         # Validate and translate before touching the network, so unsupported
@@ -213,14 +214,8 @@ class GeminiProvider(Provider):
 
         try:
             resp = await self.client.post(url, json=payload, headers=self._headers())
-        except httpx.TimeoutException as e:
-            raise ProviderError(
-                504, "provider_timeout", "Provider request timed out", True
-            ) from e
         except httpx.RequestError as e:
-            raise ProviderError(
-                502, "provider_unreachable", f"Could not reach provider: {e}", True
-            ) from e
+            raise error_from_httpx(self.name, e) from e
 
         if resp.status_code != 200:
             raise self._to_error(resp)
@@ -231,11 +226,11 @@ class GeminiProvider(Provider):
         """Yield OpenAI-format chunks translated from Gemini's SSE stream."""
         if not self.api_key:
             raise ProviderError(
-                500, "missing_api_key", "GEMINI_API_KEY is not set", False
+                500, "missing_api_key", "GEMINI_API_KEY is not set", False, self.name
             )
         if req.n != 1:
             raise ProviderError(
-                400, "unsupported_parameter", "Only n=1 is supported", False
+                400, "unsupported_parameter", "Only n=1 is supported", False, self.name
             )
 
         payload = build_payload(req)  # rejects unsupported input before any request
@@ -262,6 +257,7 @@ class GeminiProvider(Provider):
                 params={"alt": "sse"},
                 json=payload,
                 headers=self._headers(),
+                timeout=make_timeout(settings.provider_stream_read_timeout),
             ) as resp:
                 if resp.status_code != 200:
                     await resp.aread()  # body is needed to build the error
@@ -282,6 +278,7 @@ class GeminiProvider(Provider):
                                 "content_blocked",
                                 f"Prompt blocked by provider: {block}",
                                 False,
+                                self.name,
                             )
                         continue  # e.g. a metadata-only event
 
@@ -310,18 +307,17 @@ class GeminiProvider(Provider):
                         "stream_truncated",
                         "Provider stream ended before completion",
                         False,
+                        self.name,
                     )
-        except httpx.TimeoutException as e:
-            raise ProviderError(
-                504, "provider_timeout", "Provider stream timed out", True
-            ) from e
         except httpx.RequestError as e:
-            raise ProviderError(
-                502, "provider_unreachable", f"Provider stream failed: {e}", True
-            ) from e
+            raise error_from_httpx(self.name, e) from e
         except ValueError as e:
             raise ProviderError(
-                502, "invalid_stream_data", f"Unreadable stream data: {e}", False
+                502,
+                "invalid_stream_data",
+                f"Unreadable stream data: {e}",
+                False,
+                self.name,
             ) from e
 
     async def health(self) -> bool:

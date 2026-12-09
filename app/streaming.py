@@ -5,7 +5,7 @@ from typing import AsyncIterator
 from fastapi.responses import StreamingResponse
 
 from app.providers.base import Provider, ProviderError
-from app.schemas import ChatCompletionChunk, ChatCompletionRequest, ErrorBody, ErrorResponse
+from app.schemas import ChatCompletionChunk, ChatCompletionRequest
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -32,12 +32,10 @@ async def sse_stream(
         yield sse("[DONE]")
         completed = True
     except ProviderError as e:
-        # Headers are already sent, so report the failure as an event.
-        # No [DONE] follows, so clients can tell the stream did not finish.
-        body = ErrorResponse(
-            error=ErrorBody(message=e.message, type="provider_error", code=e.code)
-        )
-        yield sse(json.dumps(body.model_dump()))
+        # Headers are already sent, so report the failure as an event, using the
+        # same error body as non-streaming responses. No [DONE] follows, so
+        # clients can tell the stream did not finish.
+        yield sse(json.dumps(e.to_dict()))
     finally:
         await rest.aclose()
         logger.info("SSE stream closed (completed=%s)", completed)
@@ -49,7 +47,7 @@ async def stream_response(
     agen = provider.stream(req)
     try:
         # Read the first chunk BEFORE returning, so errors that happen before
-        # any text (bad key, 503, unsupported input) become normal JSON errors.
+        # any text (bad key, 503, timeout, unsupported input) become normal JSON errors.
         first = await agen.__anext__()
     except StopAsyncIteration:
         raise ProviderError(
