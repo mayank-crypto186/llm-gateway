@@ -138,3 +138,104 @@ async def test_gemini_http_error_carries_upstream_status():
     assert exc.value.upstream_status == 503
     assert exc.value.provider == "gemini"
     await provider.aclose()
+    
+GEMINI_STREAM_PATH = "/v1beta/models/gemini-test:streamGenerateContent"
+SSE_HEADERS = {"content-type": "text/event-stream"}
+
+GROQ_STREAM_BODY = (
+    'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m",'
+    '"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
+    "data: [DONE]\n\n"
+).encode()
+
+GEMINI_STREAM_BODY = (
+    'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},'
+    '"finishReason":"STOP"}]}\n\n'
+).encode()
+
+
+def stream_req(model: str) -> ChatCompletionRequest:
+    return ChatCompletionRequest(
+        model=model,
+        messages=[ChatMessage(role="user", content="hi")],
+        stream=True,
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_groq_stream_uses_stream_read_timeout(monkeypatch):
+    monkeypatch.setattr(settings, "provider_read_timeout", 11.0)
+    monkeypatch.setattr(settings, "provider_stream_read_timeout", 7.0)
+    route = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, content=GROQ_STREAM_BODY, headers=SSE_HEADERS)
+    )
+    provider = GroqProvider(api_key="k", base_url=GROQ_BASE)
+    _ = [c async for c in provider.stream(stream_req("llama-test"))]
+    timeout = route.calls.last.request.extensions["timeout"]
+    assert timeout["read"] == 7.0  # the streaming value, not the 11.0 default
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_gemini_stream_uses_stream_read_timeout(monkeypatch):
+    monkeypatch.setattr(settings, "provider_read_timeout", 11.0)
+    monkeypatch.setattr(settings, "provider_stream_read_timeout", 7.0)
+    route = respx.route(method="POST", path=GEMINI_STREAM_PATH).mock(
+        return_value=httpx.Response(
+            200, content=GEMINI_STREAM_BODY, headers=SSE_HEADERS
+        )
+    )
+    provider = GeminiProvider(api_key="k", base_url=GEMINI_BASE)
+    _ = [c async for c in provider.stream(stream_req("gemini-test"))]
+    timeout = route.calls.last.request.extensions["timeout"]
+    assert timeout["read"] == 7.0
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_non_streaming_requests_keep_the_regular_read_timeout(monkeypatch):
+    # Contrast check: only streaming gets the stream-specific value.
+    monkeypatch.setattr(settings, "provider_read_timeout", 11.0)
+    monkeypatch.setattr(settings, "provider_stream_read_timeout", 7.0)
+    route = respx.post(GEMINI_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "hi"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
+        )
+    )
+    provider = GeminiProvider(api_key="k", base_url=GEMINI_BASE)  # built after patch
+    await provider.chat(req_for("gemini-test"))
+    assert route.calls.last.request.extensions["timeout"]["read"] == 11.0
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_read_timeout_before_first_chunk_raises_normalized_error():
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        side_effect=httpx.ReadTimeout("slow")
+    )
+    respx.route(method="POST", path=GEMINI_STREAM_PATH).mock(
+        side_effect=httpx.ReadTimeout("slow")
+    )
+    groq = GroqProvider(api_key="k", base_url=GROQ_BASE)
+    gemini = GeminiProvider(api_key="k", base_url=GEMINI_BASE)
+    for provider, model in ((groq, "llama-test"), (gemini, "gemini-test")):
+        with pytest.raises(ProviderError) as exc:
+            await provider.stream(stream_req(model)).__anext__()
+        assert exc.value.status_code == 504
+        assert exc.value.code == "provider_timeout"
+        assert exc.value.provider == provider.name
+        assert exc.value.retryable is True
+    await groq.aclose()
+    await gemini.aclose()

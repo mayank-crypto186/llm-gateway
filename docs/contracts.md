@@ -37,3 +37,19 @@ Client body: {"error": {"message", "type", "code", "provider"}} (provider omitte
 Timeouts (env vars, seconds): PROVIDER_CONNECT_TIMEOUT=5, PROVIDER_READ_TIMEOUT=60,
 PROVIDER_STREAM_READ_TIMEOUT=60 (max gap between chunks), PROVIDER_WRITE_TIMEOUT=10,
 PROVIDER_POOL_TIMEOUT=5.
+## Streaming errors (stream: true)
+- Errors that happen **before the first chunk** (bad provider key, 503, timeout,
+  unsupported input, blocked prompt) are returned as a normal JSON response with the
+  matching HTTP status and the standard error body.
+- Errors that happen **after streaming has started** cannot change the HTTP status
+  (headers are already sent, status 200). The gateway sends one SSE event using the
+  same standard error body, then closes the stream:
+
+      data: {"error": {"message": "...", "type": "api_error", "code": "stream_truncated", "provider": "gemini"}}
+
+- `data: [DONE]` is sent **only** after a stream that completed normally. A stream
+  that ends without `[DONE]` (error event or dropped connection) did not finish, and
+  clients must not treat its partial text as a complete answer.
+- A stream that ends early without a finish reason is reported as `stream_truncated`.
+- A client disconnect stops the upstream provider stream (the connection is closed).
+- Mid-stream failure handling is a first version; Week 2 Day 5 finalizes it.
