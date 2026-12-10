@@ -62,3 +62,22 @@ def client(app):
 @pytest.fixture
 def auth_headers(valid_key):
     return {"Authorization": f"Bearer {valid_key}"}
+
+# ---------- fake provider fixtures (Week 2) ----------
+from tests.helpers.fake_provider_server import FakeProvider  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def _fake_provider_server():
+    fake = FakeProvider()
+    fake.start()
+    yield fake
+    fake.stop()
+
+
+@pytest.fixture
+def fake_provider(_fake_provider_server):
+    """A running fake provider, reset to defaults before and after each test."""
+    _fake_provider_server.reset()
+    yield _fake_provider_server
+    _fake_provider_server.reset()

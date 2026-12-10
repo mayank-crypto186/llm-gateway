@@ -1,0 +1,22 @@
+services:
+  app:
+    environment:
+      GROQ_BASE_URL: http://fake-provider:9000/v1
+    depends_on:
+      fake-provider:
+        condition: service_healthy
+
+  fake-provider:
+    build: ./tools/fake_provider
+    container_name: gateway-fake-provider
+    ports:
+      - "9000:9000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/health')"
+      interval: 5s
+      timeout: 3s
+      retries: 10
