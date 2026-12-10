@@ -10,8 +10,6 @@ from app.schemas import (
     ChatCompletionResponse,
 )
 
-RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
-
 
 def make_timeout(read: float | None = None) -> httpx.Timeout:
     """Build an httpx timeout from settings.
@@ -53,6 +51,7 @@ class ProviderError(Exception):
         retryable: bool = False,
         provider: str | None = None,
         upstream_status: int | None = None,
+        retry_after: float | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
@@ -61,6 +60,8 @@ class ProviderError(Exception):
         self.retryable = retryable
         self.provider = provider
         self.upstream_status = upstream_status  # status the provider returned, if any
+        self.retry_after = retry_after  # seconds the provider asked us to wait, if any
+        self.attempts = 1  # set by the retry helper when it gives up
 
     @property
     def type(self) -> str:
@@ -85,24 +86,46 @@ def extract_error_message(resp: httpx.Response) -> str:
         return resp.text[:200] or "Unknown provider error"
 
 
-def error_from_status(provider: str, status: int, message: str) -> ProviderError:
+def parse_retry_after(resp: httpx.Response) -> float | None:
+    """Seconds from a Retry-After header. Only the numeric form is supported;
+    the HTTP-date form is ignored."""
+    value = resp.headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def error_from_status(
+    provider: str, status: int, message: str, retry_after: float | None = None
+) -> ProviderError:
     """Normalize a provider's HTTP error status into a ProviderError."""
     if status in (401, 403):
         # Our provider key is bad. That is not the client's fault.
-        return ProviderError(502, "provider_auth_error", message, False, provider, status)
-    if status in (408, 504):
-        return ProviderError(504, "provider_timeout", message, True, provider, status)
-    if status == 429:
-        return ProviderError(429, "provider_rate_limited", message, True, provider, status)
-    if status >= 500:
-        return ProviderError(502, "provider_error", message, True, provider, status)
-    return ProviderError(
-        status,
-        "provider_bad_request",
-        message,
-        status in RETRYABLE_STATUS,
-        provider,
-        status,
+        err = ProviderError(502, "provider_auth_error", message, False, provider, status)
+    elif status in (408, 504):
+        err = ProviderError(504, "provider_timeout", message, True, provider, status)
+    elif status == 429:
+        err = ProviderError(429, "provider_rate_limited", message, True, provider, status)
+    elif status >= 500:
+        err = ProviderError(502, "provider_error", message, True, provider, status)
+    else:
+        # Other 4xx are client errors: retrying the same request cannot help.
+        err = ProviderError(
+            status, "provider_bad_request", message, False, provider, status
+        )
+    err.retry_after = retry_after
+    return err
+
+
+def error_from_response(provider: str, resp: httpx.Response) -> ProviderError:
+    """Build a ProviderError from a failed provider response (status, message
+    and Retry-After header)."""
+    return error_from_status(
+        provider, resp.status_code, extract_error_message(resp), parse_retry_after(resp)
     )
 
 

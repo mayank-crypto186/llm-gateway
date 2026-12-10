@@ -9,7 +9,7 @@ import respx
 from app.main import app, require_api_key
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
-
+from app.config import settings
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_PATH = "/v1beta/models/gemini-e2e"
@@ -269,3 +269,74 @@ async def test_missing_model_is_rejected(client):
     resp = await client.post("/v1/chat/completions", json={"messages": messages()})
     # Person B's error handlers may map validation errors to 400 or 422.
     assert resp.status_code in (400, 422)
+    
+_503 = {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_non_streaming_request_is_retried_after_a_503(client):
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        side_effect=[
+            httpx.Response(503, json=_503),
+            httpx.Response(200, json=gemini_chat_body("Recovered")),
+        ]
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "Recovered"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_client_errors_are_not_retried(client):
+    err = {"error": {"code": 400, "message": "bad request", "status": "INVALID_ARGUMENT"}}
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(400, json=err)
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 400
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_gives_up_after_the_configured_number_of_retries(client, monkeypatch):
+    monkeypatch.setattr(settings, "retry_max_retries", 1)
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 502
+    assert resp.json()["error"]["code"] == "provider_error"
+    assert route.call_count == 2  # first attempt + 1 retry
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_is_retried_before_the_first_chunk(client):
+    body = sse_body(gemini_event("Hel"), gemini_event("lo", "STOP"))
+    route = respx.route(
+        method="POST", path=f"{GEMINI_PATH}:streamGenerateContent"
+    ).mock(
+        side_effect=[
+            httpx.Response(503, json=_503),
+            httpx.Response(200, content=body, headers=SSE_HEADERS),
+        ]
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    events = parse_sse(resp.text)
+    assert stream_text(events) == "Hello"
+    assert events[-1] == "[DONE]"
+    assert route.call_count == 2

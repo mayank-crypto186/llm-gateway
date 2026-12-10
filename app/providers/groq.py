@@ -5,8 +5,7 @@ from app.providers.base import (
     Provider,
     ProviderError,
     error_from_httpx,
-    error_from_status,
-    extract_error_message,
+    error_from_response,
     make_timeout,
 )
 from app.schemas import (
@@ -55,9 +54,7 @@ class GroqProvider(Provider):
             raise error_from_httpx(self.name, e) from e
 
         if resp.status_code != 200:
-            raise error_from_status(
-                self.name, resp.status_code, extract_error_message(resp)
-            )
+            raise error_from_response(self.name, resp)
 
         # OpenAI-compatible providers already return the OpenAI format;
         # extra fields are ignored by the Pydantic model.
@@ -85,9 +82,7 @@ class GroqProvider(Provider):
             ) as resp:
                 if resp.status_code != 200:
                     await resp.aread()  # body is needed to build the error
-                    raise error_from_status(
-                        self.name, resp.status_code, extract_error_message(resp)
-                    )
+                    raise error_from_response(self.name, resp)
 
                 done = False
                 async for line in resp.aiter_lines():

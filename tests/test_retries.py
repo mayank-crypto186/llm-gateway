@@ -1,0 +1,228 @@
+import logging
+
+import httpx
+import pytest
+import respx
+
+from app.providers.base import (
+    ProviderError,
+    error_from_status,
+    parse_retry_after,
+)
+from app.providers.groq import GroqProvider
+from app.resilience import call_with_retries, compute_delay
+from app.schemas import ChatCompletionRequest, ChatMessage
+
+
+class Sleeper:
+    """Records waits instead of sleeping."""
+
+    def __init__(self):
+        self.delays: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.delays.append(seconds)
+
+
+def flaky(*outcomes):
+    """An async function whose nth call returns or raises the nth outcome
+    (the last outcome repeats)."""
+    state = {"calls": 0}
+
+    async def fn():
+        outcome = outcomes[min(state["calls"], len(outcomes) - 1)]
+        state["calls"] += 1
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    fn.state = state
+    return fn
+
+
+def retryable(code="provider_error", status=502, **kwargs):
+    return ProviderError(status, code, "boom", True, "groq", 503, **kwargs)
+
+
+def not_retryable():
+    return ProviderError(400, "provider_bad_request", "bad input", False, "groq", 400)
+
+
+async def run(fn, sleeper=None, **kwargs):
+    sleeper = sleeper or Sleeper()
+    kwargs.setdefault("max_retries", 2)
+    kwargs.setdefault("base_delay", 1.0)
+    kwargs.setdefault("max_delay", 8.0)
+    kwargs.setdefault("rng", lambda: 1.0)  # no randomness: wait == ceiling
+    result = await call_with_retries(fn, provider="groq", sleep=sleeper, **kwargs)
+    return result, sleeper
+
+
+# ---------- core behaviour ----------
+@pytest.mark.asyncio
+async def test_success_on_first_try_does_not_retry_or_wait():
+    fn = flaky("ok")
+    result, sleeper = await run(fn)
+    assert result == "ok"
+    assert fn.state["calls"] == 1
+    assert sleeper.delays == []
+
+
+@pytest.mark.asyncio
+async def test_retries_a_retryable_error_until_it_succeeds():
+    fn = flaky(retryable(), retryable(), "ok")
+    result, sleeper = await run(fn)
+    assert result == "ok"
+    assert fn.state["calls"] == 3
+    assert len(sleeper.delays) == 2
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_error_is_raised_immediately():
+    fn = flaky(not_retryable(), "ok")
+    sleeper = Sleeper()
+    with pytest.raises(ProviderError) as exc:
+        await run(fn, sleeper)
+    assert exc.value.code == "provider_bad_request"
+    assert fn.state["calls"] == 1
+    assert sleeper.delays == []
+
+
+@pytest.mark.asyncio
+async def test_gives_up_after_max_retries_and_raises_the_last_error():
+    fn = flaky(retryable())
+    sleeper = Sleeper()
+    with pytest.raises(ProviderError) as exc:
+        await run(fn, sleeper, max_retries=2)
+    assert fn.state["calls"] == 3  # first attempt + 2 retries
+    assert len(sleeper.delays) == 2
+    assert exc.value.attempts == 3
+
+
+@pytest.mark.asyncio
+async def test_zero_retries_means_a_single_attempt():
+    fn = flaky(retryable())
+    with pytest.raises(ProviderError):
+        await run(fn, max_retries=0)
+    assert fn.state["calls"] == 1
+
+
+@pytest.mark.asyncio
+async def test_other_exceptions_are_not_retried():
+    fn = flaky(ValueError("bug"))
+    with pytest.raises(ValueError):
+        await run(fn)
+    assert fn.state["calls"] == 1
+
+
+# ---------- backoff and jitter ----------
+def test_compute_delay_is_exponential_capped_and_jittered():
+    top = lambda: 1.0  # noqa: E731
+    assert [compute_delay(i, 1.0, 100.0, top) for i in range(4)] == [1.0, 2.0, 4.0, 8.0]
+    assert compute_delay(10, 1.0, 5.0, top) == 5.0  # capped at max_delay
+    assert compute_delay(2, 1.0, 100.0, lambda: 0.0) == 0.0
+    assert compute_delay(2, 1.0, 100.0, lambda: 0.5) == 2.0  # half of the 4.0 ceiling
+    assert compute_delay(3, 0.0, 100.0, top) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_waits_grow_exponentially_between_retries():
+    fn = flaky(retryable())
+    sleeper = Sleeper()
+    with pytest.raises(ProviderError):
+        await run(fn, sleeper, max_retries=3, base_delay=1.0, max_delay=100.0)
+    assert sleeper.delays == [1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_waits_are_capped():
+    fn = flaky(retryable())
+    sleeper = Sleeper()
+    with pytest.raises(ProviderError):
+        await run(fn, sleeper, max_retries=4, base_delay=1.0, max_delay=3.0)
+    assert sleeper.delays == [1.0, 2.0, 3.0, 3.0]
+
+
+# ---------- Retry-After ----------
+@pytest.mark.asyncio
+async def test_retry_after_raises_the_wait():
+    fn = flaky(retryable(retry_after=2.0), "ok")
+    _, sleeper = await run(fn, rng=lambda: 0.0)  # backoff alone would wait 0
+    assert sleeper.delays == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_longer_than_the_cap_stops_retrying():
+    fn = flaky(retryable(retry_after=30.0), "ok")
+    sleeper = Sleeper()
+    with pytest.raises(ProviderError):
+        await run(fn, sleeper, max_delay=8.0)
+    assert fn.state["calls"] == 1
+    assert sleeper.delays == []
+
+
+def test_parse_retry_after_header():
+    def resp(value):
+        headers = {} if value is None else {"retry-after": value}
+        return httpx.Response(429, headers=headers)
+
+    assert parse_retry_after(resp("3")) == 3.0
+    assert parse_retry_after(resp("1.5")) == 1.5
+    assert parse_retry_after(resp(None)) is None
+    assert parse_retry_after(resp("Wed, 21 Oct 2026 07:28:00 GMT")) is None
+    assert parse_retry_after(resp("-5")) is None
+
+
+def test_error_from_status_carries_retry_after():
+    assert error_from_status("groq", 429, "slow", retry_after=3.0).retry_after == 3.0
+    assert error_from_status("groq", 429, "slow").retry_after is None
+
+
+def test_other_4xx_statuses_are_never_retryable():
+    for status in (400, 404, 409, 422):
+        assert error_from_status("groq", status, "x").retryable is False
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_adapter_passes_retry_after_header_through():
+    base = "https://api.groq.com/openai/v1"
+    respx.post(f"{base}/chat/completions").mock(
+        return_value=httpx.Response(
+            429, json={"error": {"message": "slow down"}}, headers={"retry-after": "2"}
+        )
+    )
+    provider = GroqProvider(api_key="k", base_url=base)
+    req = ChatCompletionRequest(
+        model="llama-test", messages=[ChatMessage(role="user", content="hi")]
+    )
+    with pytest.raises(ProviderError) as exc:
+        await provider.chat(req)
+    assert exc.value.retry_after == 2.0
+    await provider.aclose()
+
+
+# ---------- logging ----------
+@pytest.mark.asyncio
+async def test_each_retry_is_logged(caplog):
+    caplog.set_level(logging.WARNING, logger="gateway.resilience")
+    fn = flaky(retryable(), retryable(), "ok")
+    await run(fn)
+    retry_lines = [r.getMessage() for r in caplog.records if "provider_retry" in r.getMessage()]
+    assert len(retry_lines) == 2
+    assert "provider=groq" in retry_lines[0]
+    assert "failed_attempt=1/3" in retry_lines[0]
+    assert "failed_attempt=2/3" in retry_lines[1]
+    assert "code=provider_error" in retry_lines[0]
+
+
+@pytest.mark.asyncio
+async def test_giving_up_is_logged(caplog):
+    caplog.set_level(logging.WARNING, logger="gateway.resilience")
+    fn = flaky(retryable())
+    with pytest.raises(ProviderError):
+        await run(fn, max_retries=1)
+    assert any(
+        "provider_giving_up" in r.getMessage() and "retries_exhausted" in r.getMessage()
+        for r in caplog.records
+    )

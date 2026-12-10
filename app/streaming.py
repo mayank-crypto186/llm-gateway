@@ -5,6 +5,7 @@ from typing import AsyncIterator
 from fastapi.responses import StreamingResponse
 
 from app.providers.base import Provider, ProviderError
+from app.resilience import call_with_retries
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest
 
 logger = logging.getLogger("uvicorn.error")
@@ -44,15 +45,26 @@ async def sse_stream(
 async def stream_response(
     provider: Provider, req: ChatCompletionRequest
 ) -> StreamingResponse:
-    agen = provider.stream(req)
-    try:
-        # Read the first chunk BEFORE returning, so errors that happen before
-        # any text (bad key, 503, timeout, unsupported input) become normal JSON errors.
-        first = await agen.__anext__()
-    except StopAsyncIteration:
-        raise ProviderError(
-            502, "empty_response", "Provider returned no data", False
-        ) from None
+    async def open_stream():
+        """Start the provider stream and read its first chunk.
+
+        Retries wrap only this step. Once the first chunk reaches the client,
+        a retry would repeat or contradict text already sent, so mid-stream
+        failures are never retried.
+        """
+        agen = provider.stream(req)
+        try:
+            first = await agen.__anext__()
+        except StopAsyncIteration:
+            raise ProviderError(
+                502, "empty_response", "Provider returned no data", False, provider.name
+            ) from None
+        except BaseException:
+            await agen.aclose()  # also covers cancellation (client disconnect)
+            raise
+        return first, agen
+
+    first, agen = await call_with_retries(open_stream, provider=provider.name)
     return StreamingResponse(
         sse_stream(first, agen),
         media_type="text/event-stream",
