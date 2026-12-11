@@ -12,6 +12,7 @@ from app.errors import register_error_handlers
 from app.providers.base import ProviderError
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
+from app.resilience import call_with_retries
 from app.routes_models import router as models_router
 from app.schemas import (
     ChatCompletionRequest,
@@ -74,4 +75,6 @@ async def chat_completions(
     provider = pick_provider(request, req.model)
     if req.stream:
         return await stream_response(provider, req)
-    return await provider.chat(req)
+    return await call_with_retries(
+        lambda: provider.chat(req), provider=provider.name
+    )
