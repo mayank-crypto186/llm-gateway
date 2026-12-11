@@ -12,6 +12,7 @@ from app.providers.base import (
     error_from_status,
     extract_error_message,
     make_timeout,
+    parse_retry_after,
 )
 from app.schemas import (
     ChatCompletionChunk,
@@ -193,7 +194,9 @@ class GeminiProvider(Provider):
             return ProviderError(
                 502, "provider_auth_error", message, False, self.name, 400
             )
-        return error_from_status(self.name, resp.status_code, message)
+        return error_from_status(
+            self.name, resp.status_code, message, parse_retry_after(resp)
+        )
 
     async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
         if not self.api_key:

@@ -53,3 +53,20 @@ PROVIDER_POOL_TIMEOUT=5.
 - A stream that ends early without a finish reason is reported as `stream_truncated`.
 - A client disconnect stops the upstream provider stream (the connection is closed).
 - Mid-stream failure handling is a first version; Week 2 Day 5 finalizes it.
+
+## Retry policy
+- Applies to provider calls made by `/v1/chat/completions`, wrapped by
+  `call_with_retries` in `app/resilience.py`.
+- Retried: errors with `retryable=true` (429, 5xx, timeouts, connection failures).
+  Never retried: 4xx client errors, auth errors, unsupported input, stream_truncated.
+- Backoff: exponential with full jitter. Wait before retry n is a random value
+  between 0 and min(RETRY_MAX_DELAY, RETRY_BASE_DELAY * 2^n).
+- `Retry-After` (numeric seconds) raises the wait. If it exceeds RETRY_MAX_DELAY,
+  the gateway stops retrying and returns the error.
+- Streaming: retried only before the first chunk is sent. Failures after that are
+  never retried (see "Streaming errors").
+- Settings (env vars): RETRY_MAX_RETRIES=2 (retries after the first attempt),
+  RETRY_BASE_DELAY=0.5, RETRY_MAX_DELAY=8.
+- Logs: a WARNING per retry (`provider_retry provider=... failed_attempt=1/3
+  code=... wait=...s`) and one when giving up (`provider_giving_up`).
+- Worst-case latency is about (retries + 1) x read timeout plus the waits.

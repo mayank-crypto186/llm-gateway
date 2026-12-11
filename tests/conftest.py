@@ -7,7 +7,7 @@ from app.errors import register_error_handlers
 from app.middleware import RequestIDMiddleware
 from app.routes_models import router as models_router
 from app.security import generate_api_key, hash_api_key
-
+from app.config import settings
 
 class FakePool:
     """Mimics the asyncpg pool for the api_keys lookup. Only active keys are returned."""
@@ -81,3 +81,8 @@ def fake_provider(_fake_provider_server):
     _fake_provider_server.reset()
     yield _fake_provider_server
     _fake_provider_server.reset()
+
+@pytest.fixture(autouse=True)
+def fast_retries(monkeypatch):
+    """Retry without real waiting in every test."""
+    monkeypatch.setattr(settings, "retry_base_delay", 0.0)
