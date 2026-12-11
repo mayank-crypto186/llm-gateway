@@ -226,3 +226,64 @@ async def test_giving_up_is_logged(caplog):
         "provider_giving_up" in r.getMessage() and "retries_exhausted" in r.getMessage()
         for r in caplog.records
     )
+    
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "network_error",
+    [
+        httpx.ConnectTimeout("connection timed out"),
+        httpx.ReadTimeout("response timed out"),
+        httpx.ConnectError("connection refused"),
+    ],
+)
+@respx.mock
+async def test_adapter_retries_network_failure_then_succeeds(network_error):
+    base = "https://api.groq.com/openai/v1"
+
+    route = respx.post(f"{base}/chat/completions").mock(
+        side_effect=[
+            network_error,
+            httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "llama-test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": "Success",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 5,
+                        "completion_tokens": 2,
+                        "total_tokens": 7,
+                    },
+                },
+            ),
+        ]
+    )
+
+    provider = GroqProvider(api_key="k", base_url=base)
+    req = ChatCompletionRequest(
+        model="llama-test",
+        messages=[ChatMessage(role="user", content="hi")],
+    )
+
+    try:
+        result, sleeper = await run(
+            lambda: provider.chat(req),
+            max_retries=1,
+        )
+
+        assert route.call_count == 2
+        assert result.choices[0].message.content == "Success"
+        assert sleeper.delays == [1.0]
+    finally:
+        await provider.aclose()
