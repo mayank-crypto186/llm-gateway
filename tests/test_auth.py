@@ -45,6 +45,8 @@ class BrokenPool:
 class FakeProvider:
     """Returns a mock chat completion without calling an external API."""
 
+    name = "fake"
+
     async def chat(self, req):
         return ChatCompletionResponse(
             id="chatcmpl-test",
