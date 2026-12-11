@@ -53,10 +53,10 @@ class State:
         self.by_status: dict[str, int] = {}
         self.recent: list[dict] = []
 
-    def record(self, status: int, latency_ms: float, stream: bool, model: str):
+    def record(self, status, latency_ms: float, stream: bool, model: str):
         self.total += 1
         self.by_status[str(status)] = self.by_status.get(str(status), 0) + 1
-        self.recent.append({"status": status, "latency_ms": round(latency_ms, 1), "stream": stream, "model": model})
+        self.recent.append({"at": time.time(), "status": status, "latency_ms": round(latency_ms, 1), "stream": stream, "model": model})
         self.recent = self.recent[-50:]
 
 
@@ -151,8 +151,8 @@ async def chat(request: Request):
     outcome = _decide(request)
 
     if outcome == "hang":
+        state.record("hang", 0, stream, model)  # counted when it arrives, not when it finishes
         await asyncio.sleep(b.hang_seconds)
-        state.record(200, (time.perf_counter() - start) * 1000, stream, model)
         return JSONResponse(status_code=504, content={"error": {"message": "simulated hang finished"}})
 
     delay = b.latency_ms + (state.rng.randint(0, b.jitter_ms) if b.jitter_ms else 0)

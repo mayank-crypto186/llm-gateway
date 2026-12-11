@@ -269,7 +269,6 @@ async def test_missing_model_is_rejected(client):
     resp = await client.post("/v1/chat/completions", json={"messages": messages()})
     # Person B's error handlers may map validation errors to 400 or 422.
     assert resp.status_code in (400, 422)
-    
 _503 = {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}}
 
 
