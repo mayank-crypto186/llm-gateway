@@ -1,6 +1,6 @@
 
 """Acceptance tests and unit tests for gateway retry behavior."""
-
+from app import main as gateway_main
 import logging
 import time
 
@@ -138,36 +138,49 @@ async def test_retry_after_header_is_respected(gateway, fake_provider):
     assert elapsed >= 0.9
 
 
-@pytest.mark.asyncio
-async def test_backoff_has_jitter_and_is_capped(gateway, fake_provider):
-    """Check that retry delays vary and remain within the configured cap."""
 
-    gaps = []
+@pytest.mark.asyncio
+async def test_backoff_has_jitter_and_is_capped(
+    gateway, fake_provider, monkeypatch
+):
+    """Verify jitter and delay cap using mocked randomness and sleep."""
+
+    delays = []
+    random_values = iter([0.5, 0.75])
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    async def controlled_retries(fn, provider, **kwargs):
+        return await call_with_retries(
+            fn,
+            provider=provider,
+            sleep=fake_sleep,
+            rng=lambda: next(random_values),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(
+        gateway_main,
+        "call_with_retries",
+        controlled_retries,
+    )
+
+    fake_provider.set(fail_next=2)
 
     async with gateway(
         max_attempts=3,
         base_delay=0.05,
         max_delay=0.1,
     ) as client:
+        response = await client.post(URL, json=REQ)
 
-        for _ in range(8):
-            fake_provider.reset()
-            fake_provider.set(fail_next=2)
+    assert response.status_code == 200
+    assert fake_provider.calls == 3
 
-            await client.post(URL, json=REQ)
+    assert delays == pytest.approx([0.025, 0.075])
+    assert all(delay <= 0.1 for delay in delays)
 
-            times = [
-                event["at"]
-                for event in fake_provider.stats()["recent"]
-            ]
-
-            gaps += [
-                b - a for a, b in zip(times, times[1:])
-            ]
-
-    assert len(gaps) == 16
-    assert len({round(g, 3) for g in gaps}) > 1
-    assert max(gaps) < 0.1 + 0.25
 
 
 @pytest.mark.asyncio
