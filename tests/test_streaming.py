@@ -15,7 +15,8 @@ from app.schemas import (
     DeltaMessage,
     StreamChoice,
 )
-from app.streaming import sse_stream
+from app.streaming import sse_stream, stream_response
+from app.router import Target
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -239,3 +240,67 @@ async def test_sse_stream_closes_upstream_when_consumer_stops_early():
     await stream.__anext__()  # second event
     await stream.aclose()  # what a client disconnect triggers
     assert closed
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_empty_stream_falls_back_to_next_provider():
+    groq_route = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body("[DONE]"),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    gemini_route = respx.route(
+        method="POST",
+        path=GEMINI_PATH,
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(
+                gemini_event("Recovered", "STOP")
+            ),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    groq = GroqProvider(api_key="k", base_url=GROQ_BASE)
+    gemini = GeminiProvider(api_key="k", base_url=GEMINI_BASE)
+
+    providers = {
+        "groq": groq,
+        "gemini": gemini,
+    }
+
+    targets = [
+        Target("groq", "llama-test"),
+        Target("gemini", "gemini-test"),
+    ]
+
+    try:
+        response = await stream_response(
+            providers,
+            targets,
+            req_for("chain"),
+        )
+
+        events = [
+            event async for event in response.body_iterator
+        ]
+
+        assert response.headers["x-gateway-provider"] == "gemini"
+        assert response.headers["x-gateway-model"] == "gemini-test"
+        assert response.headers["x-gateway-fallbacks"] == "1"
+
+        assert "Recovered" in "".join(events)
+        assert events[-1] == "data: [DONE]\n\n"
+
+        assert groq_route.call_count == 1
+        assert gemini_route.call_count == 1
+
+    finally:
+        await groq.aclose()
+        await gemini.aclose()

@@ -466,3 +466,165 @@ async def test_direct_model_still_works_with_no_fallbacks(client):
     assert resp.status_code == 200
     assert resp.headers["x-gateway-provider"] == "gemini"
     assert resp.headers["x-gateway-fallbacks"] == "0"
+
+@pytest.mark.asyncio
+async def test_models_matches_routing_config(client):
+    resp = await client.get("/v1/models")
+
+    assert resp.status_code == 200
+
+    data = resp.json()
+    assert data["object"] == "list"
+
+    ids = [model["id"] for model in data["data"]]
+
+    assert ids == app.state.router.names()
+    assert set(ids) == {
+        "gemini-e2e",
+        "llama-e2e",
+        "e2e-chain",
+    }
+
+    for model_id in ids:
+        assert app.state.router.resolve(model_id)
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_fallback_on_truncated_before_first_chunk(client):
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:streamGenerateContent",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=b"",
+            headers=SSE_HEADERS,
+        )
+    )
+
+    body = sse_body(
+        groq_event("Recovered"),
+        groq_event(None, "stop"),
+        "[DONE]",
+    )
+
+    groq = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=body,
+            headers=SSE_HEADERS,
+        )
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+            "stream": True,
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "groq"
+    assert resp.headers["x-gateway-model"] == "llama-e2e"
+    assert resp.headers["x-gateway-fallbacks"] == "1"
+
+    events = parse_sse(resp.text)
+
+    assert stream_text(events) == "Recovered"
+    assert events[-1] == "[DONE]"
+    assert gemini.call_count == 1
+    assert groq.call_count == 1
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_does_not_fall_back_after_first_chunk(client):
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:streamGenerateContent",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(gemini_event("Partial")),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    groq = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(
+                groq_event("Fallback"),
+                groq_event(None, "stop"),
+                "[DONE]",
+            ),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+            "stream": True,
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "gemini"
+    assert resp.headers["x-gateway-fallbacks"] == "0"
+
+    events = parse_sse(resp.text)
+
+    assert stream_text(events) == "Partial"
+    assert "[DONE]" not in events
+    assert json.loads(events[-1])["error"]["code"] == "stream_truncated"
+
+    assert gemini.call_count == 1
+    assert not groq.called
+@pytest.mark.asyncio
+@respx.mock
+async def test_all_streaming_targets_fail(client):
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:streamGenerateContent",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=b"",
+            headers=SSE_HEADERS,
+        )
+    )
+
+    groq = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body("[DONE]"),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+            "stream": True,
+        },
+    )
+
+    assert resp.status_code == 502
+    assert resp.headers["content-type"].startswith("application/json")
+
+    error = resp.json()["error"]
+
+    assert error["code"] == "empty_response"
+    assert error["provider"] == "groq"
+    assert gemini.call_count == 1
+    assert groq.call_count == 1

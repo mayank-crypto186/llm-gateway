@@ -143,3 +143,40 @@ async def test_fallback_is_logged(caplog):
 )
 def test_fallback_eligible(error, expected):
     assert error.fallback_eligible is expected
+    
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    ["stream_truncated", "empty_response"],
+)
+async def test_extra_fallback_codes_allow_fallback(code):
+    failure = ProviderError(502, code, "boom", False, "gemini")
+    attempt = make_attempt({A: failure, B: "ok"})
+
+    result = await run(
+        [A, B],
+        attempt,
+        extra_fallback_codes=frozenset({
+            "stream_truncated",
+            "empty_response",
+        }),
+    )
+
+    assert result == ("ok", B, 1)
+    assert attempt.calls == [A, B]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    ["stream_truncated", "empty_response"],
+)
+async def test_extra_fallback_codes_are_disabled_by_default(code):
+    failure = ProviderError(502, code, "boom", False, "gemini")
+    attempt = make_attempt({A: failure, B: "ok"})
+
+    with pytest.raises(ProviderError) as exc:
+        await run([A, B], attempt)
+
+    assert exc.value.code == code
+    assert attempt.calls == [A]

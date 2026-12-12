@@ -9,7 +9,7 @@ from app.routes_models import router as models_router
 from app.security import generate_api_key, hash_api_key
 from app.config import settings
 from app.main import app as fastapi_app
-from app.router import Target
+from app.router import Target, load_router
 
 class LegacyRouter:
     """Test shim that routes like the code did before the router existed:
@@ -62,6 +62,7 @@ def app(fake_pool):
     register_error_handlers(app)
     app.include_router(models_router)
     app.state.db_pool = fake_pool
+    app.state.router = load_router({"groq", "gemini"})
 
     @app.get("/whoami")
     async def whoami(key: ApiKey = Depends(require_api_key)):

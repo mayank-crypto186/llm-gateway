@@ -18,29 +18,36 @@ def sse(data: str) -> str:
 
 
 async def sse_stream(
-    first: ChatCompletionChunk, rest: AsyncIterator[ChatCompletionChunk]
+    first: ChatCompletionChunk,
+    rest: AsyncIterator[ChatCompletionChunk],
 ):
-    """Turn provider chunks into SSE text, always closing the upstream stream.
+    """Turn provider chunks into SSE text.
 
-    Closing in `finally` covers all three exits: normal completion, a provider
-    failure mid-stream, and the client disconnecting (Starlette cancels this
-    generator, which runs the finally block).
+    Always close the upstream stream on completion,
+    provider failure, or client disconnection.
     """
     completed = False
+
     try:
         yield sse(first.model_dump_json(exclude_none=True))
+
         async for chunk in rest:
             yield sse(chunk.model_dump_json(exclude_none=True))
+
         yield sse("[DONE]")
         completed = True
+
     except ProviderError as e:
-        # Headers are already sent, so report the failure as an event, using the
-        # same error body as non-streaming responses. No [DONE] follows, so
-        # clients can tell the stream did not finish.
+        # Headers have already been sent.
+        # Report the failure without retrying or falling back.
+        # Do not send [DONE] for an incomplete stream.
         yield sse(json.dumps(e.to_dict()))
+
     finally:
         await rest.aclose()
-        logger.info("SSE stream closed (completed=%s)", completed)
+        logger.info(
+            "SSE stream closed (completed=%s)", completed
+        )
 
 
 async def stream_response(
@@ -48,27 +55,49 @@ async def stream_response(
     targets: list[Target],
     req: ChatCompletionRequest,
 ) -> StreamingResponse:
-    async def open_stream(target: Target):
-        """Start one provider's stream and read its first chunk.
 
-        Retries and fallback wrap only this step. Once the first chunk reaches
-        the client, a retry or a switch would repeat or contradict text already
-        sent, so mid-stream failures are never retried.
+    async def open_stream(target: Target):
+        """Start a provider stream and read its first chunk.
+
+        Retries and fallback are allowed only during this step.
+        Once a first chunk is obtained, mid-stream failures
+        are never retried or redirected.
         """
         provider = providers[target.provider]
-        agen = provider.stream(req.model_copy(update={"model": target.model}))
+
+        agen = provider.stream(
+            req.model_copy(update={"model": target.model})
+        )
+
         try:
             first = await agen.__anext__()
+
         except StopAsyncIteration:
+            await agen.aclose()
+
             raise ProviderError(
-                502, "empty_response", "Provider returned no data", False, provider.name
+                502,
+                "empty_response",
+                "Provider returned no data",
+                False,
+                provider.name,
             ) from None
+
         except BaseException:
-            await agen.aclose()  # also covers cancellation (client disconnect)
+            await agen.aclose()
             raise
+
         return first, agen
 
-    (first, agen), target, fallbacks = await call_with_fallback(targets, open_stream)
+    (first, agen), target, fallbacks = await call_with_fallback(
+        targets,
+        open_stream,
+        extra_fallback_codes=frozenset({
+            "stream_truncated",
+            "empty_response",
+        }),
+    )
+
     return StreamingResponse(
         sse_stream(first, agen),
         media_type="text/event-stream",
