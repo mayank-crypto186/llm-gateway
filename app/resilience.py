@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import random
-from typing import Awaitable, Callable, TypeVar
+from typing import Awaitable, Callable, Sequence, TypeVar
 
 from app.config import settings
 from app.providers.base import ProviderError
+from app.router import Target
 
 logger = logging.getLogger("gateway.resilience")
 
@@ -101,3 +102,53 @@ async def call_with_retries(
             )
             await sleep(wait)
             attempt += 1
+
+
+async def call_with_fallback(
+    targets: Sequence[Target],
+    attempt: Callable[[Target], Awaitable[T]],
+    **retry_kwargs,
+) -> tuple[T, Target, int]:
+    """Try each target in order until one succeeds.
+
+    Each target gets its own retries (call_with_retries). When a target fails
+    with a fallback-eligible error, the next target is tried. Other errors are
+    raised immediately. If every target fails, the last error is raised.
+
+    Returns (result, the target that succeeded, number of targets skipped).
+    `retry_kwargs` are passed to call_with_retries (used by tests).
+    """
+    if not targets:
+        raise ValueError("call_with_fallback needs at least one target")
+
+    last_error: ProviderError | None = None
+    for index, target in enumerate(targets):
+        try:
+            value = await call_with_retries(
+                lambda t=target: attempt(t), provider=target.provider, **retry_kwargs
+            )
+            return value, target, index
+        except ProviderError as err:
+            if not err.fallback_eligible:
+                raise
+            last_error = err
+            if index + 1 < len(targets):
+                nxt = targets[index + 1]
+                logger.warning(
+                    "provider_fallback from=%s/%s to=%s/%s code=%s upstream_status=%s attempts=%d",
+                    target.provider, target.model, nxt.provider, nxt.model,
+                    err.code, err.upstream_status, err.attempts,
+                    extra={
+                        "from_provider": target.provider,
+                        "to_provider": nxt.provider,
+                        "error_code": err.code,
+                    },
+                )
+            else:
+                logger.warning(
+                    "fallback_exhausted targets=%d last_provider=%s last_code=%s",
+                    len(targets), target.provider, err.code,
+                )
+
+    assert last_error is not None
+    raise last_error

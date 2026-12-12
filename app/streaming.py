@@ -5,7 +5,8 @@ from typing import AsyncIterator
 from fastapi.responses import StreamingResponse
 
 from app.providers.base import Provider, ProviderError
-from app.resilience import call_with_retries
+from app.resilience import call_with_fallback
+from app.router import Target
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest
 
 logger = logging.getLogger("uvicorn.error")
@@ -43,16 +44,19 @@ async def sse_stream(
 
 
 async def stream_response(
-    provider: Provider, req: ChatCompletionRequest
+    providers: dict[str, Provider],
+    targets: list[Target],
+    req: ChatCompletionRequest,
 ) -> StreamingResponse:
-    async def open_stream():
-        """Start the provider stream and read its first chunk.
+    async def open_stream(target: Target):
+        """Start one provider's stream and read its first chunk.
 
-        Retries wrap only this step. Once the first chunk reaches the client,
-        a retry would repeat or contradict text already sent, so mid-stream
-        failures are never retried.
+        Retries and fallback wrap only this step. Once the first chunk reaches
+        the client, a retry or a switch would repeat or contradict text already
+        sent, so mid-stream failures are never retried.
         """
-        agen = provider.stream(req)
+        provider = providers[target.provider]
+        agen = provider.stream(req.model_copy(update={"model": target.model}))
         try:
             first = await agen.__anext__()
         except StopAsyncIteration:
@@ -64,9 +68,15 @@ async def stream_response(
             raise
         return first, agen
 
-    first, agen = await call_with_retries(open_stream, provider=provider.name)
+    (first, agen), target, fallbacks = await call_with_fallback(targets, open_stream)
     return StreamingResponse(
         sse_stream(first, agen),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Gateway-Provider": target.provider,
+            "X-Gateway-Model": target.model,
+            "X-Gateway-Fallbacks": str(fallbacks),
+        },
     )

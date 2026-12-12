@@ -8,7 +8,23 @@ from app.middleware import RequestIDMiddleware
 from app.routes_models import router as models_router
 from app.security import generate_api_key, hash_api_key
 from app.config import settings
+from app.main import app as fastapi_app
+from app.router import Target
 
+class LegacyRouter:
+    """Test shim that routes like the code did before the router existed:
+    gemini* models go to Gemini, everything else to Groq. Tests that care
+    about real routing (test_e2e.py, test_router.py) set their own router."""
+
+    def resolve(self, name: str) -> list[Target]:
+        provider = "gemini" if name.lower().startswith("gemini") else "groq"
+        return [Target(provider, name)]
+
+
+@pytest.fixture(autouse=True)
+def default_router():
+    fastapi_app.state.router = LegacyRouter()
+    yield
 class FakePool:
     """Mimics the asyncpg pool for the api_keys lookup. Only active keys are returned."""
 
