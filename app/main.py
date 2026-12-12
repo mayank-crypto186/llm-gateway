@@ -2,7 +2,8 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
-
+from app.provider_health import HealthTracker
+from app.routes_status import router as status_router
 from app.auth import ApiKey, require_api_key
 from app.streaming import stream_response
 from app.logging_setup import setup_logging
@@ -38,11 +39,13 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.state.health = HealthTracker()
 setup_logging()
 app.add_middleware(RequestIDMiddleware)
 
 register_error_handlers(app)
 app.include_router(models_router)
+app.include_router(status_router)
 
 
 @app.exception_handler(ProviderError)
