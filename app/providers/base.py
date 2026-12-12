@@ -10,6 +10,9 @@ from app.schemas import (
     ChatCompletionResponse,
 )
 
+# Provider-side problems that justify trying another provider even though a
+# retry would not help: our key for that provider is bad or missing.
+FALLBACK_CODES = {"provider_auth_error", "missing_api_key"}
 
 def make_timeout(read: float | None = None) -> httpx.Timeout:
     """Build an httpx timeout from settings.
@@ -66,7 +69,21 @@ class ProviderError(Exception):
     @property
     def type(self) -> str:
         return error_type(self.status_code, self.code)
+    @property
+    def fallback_eligible(self) -> bool:
+        """True if trying a different provider or model could help.
 
+        Eligible: retryable errors (once retries are used up), an unusable
+        provider (bad or missing key), and an upstream 404 (the provider no
+        longer has that model). Client errors such as unsupported input or
+        blocked prompts are not eligible: another provider would not fix them.
+        """
+        return (
+            self.retryable
+            or self.code in FALLBACK_CODES
+            or self.upstream_status == 404
+        )
+        
     def to_dict(self) -> dict:
         """The standard error body sent to clients."""
         error = {"message": self.message, "type": self.type, "code": self.code}

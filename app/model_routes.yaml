@@ -1,0 +1,17 @@
+# Which model names clients can request, and how requests are routed.
+
+# Direct models: the name a client sends as "model", and the provider that serves it.
+models:
+  gemini-3.6-flash: gemini
+  gemini-3.7-flash: gemini
+  gemini-3.8-flash: gemini
+  llama-3.1-8b-instant: groq
+
+# Model groups: a name that maps to an ordered list of targets. If a target fails
+# (after its retries), the next one is tried. Group names must not match a model name.
+groups:
+  default:
+    - {provider: gemini, model: gemini-3.6-flash}
+    - {provider: gemini, model: gemini-3.7-flash}
+    - {provider: groq, model: llama-3.1-8b-instant}
+

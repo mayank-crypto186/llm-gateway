@@ -9,7 +9,7 @@ import pytest
 import respx
 
 from tests.helpers.gateway_factory import make_gateway
-
+from app import resilience as resilience_module
 from app.providers.base import (
     ProviderError,
     error_from_status,
@@ -161,7 +161,7 @@ async def test_backoff_has_jitter_and_is_capped(
         )
 
     monkeypatch.setattr(
-        gateway_main,
+        resilience_module,
         "call_with_retries",
         controlled_retries,
     )
