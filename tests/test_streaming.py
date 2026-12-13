@@ -1,10 +1,12 @@
-import json
 
+import json
+import asyncio
 import httpx
 import pytest
 import respx
 
 from app.config import settings
+from app.provider_health import HealthTracker
 from app.providers.base import ProviderError
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
@@ -111,7 +113,7 @@ async def test_groq_error_before_stream_is_raised_on_first_chunk():
 @pytest.mark.asyncio
 @respx.mock
 async def test_groq_stream_without_done_is_truncated():
-    body = sse_body(groq_event("Hel"))  # no finish, no [DONE]
+    body = sse_body(groq_event("Hel"))
     respx.post(f"{GROQ_BASE}/chat/completions").mock(
         return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
     )
@@ -236,11 +238,51 @@ async def test_sse_stream_closes_upstream_when_consumer_stops_early():
     agen = upstream()
     first = await agen.__anext__()
     stream = sse_stream(first, agen)
-    await stream.__anext__()  # first event
-    await stream.__anext__()  # second event
-    await stream.aclose()  # what a client disconnect triggers
+    await stream.__anext__()
+    await stream.__anext__()
+    await stream.aclose()
     assert closed
 
+
+# ---------- Health tracking and cancellation ----------
+@pytest.mark.asyncio
+async def test_stream_cancellation_does_not_affect_provider_health():
+    health = HealthTracker()
+    closed = False
+
+    class FakeProvider:
+        name = "fake"
+
+        async def stream(self, req):
+            nonlocal closed
+            try:
+                yield mk("first")
+                await asyncio.Event().wait()
+            finally:
+                closed = True
+
+    providers = {"groq": FakeProvider()}
+    targets = [Target("groq", "test-model")]
+
+    response = await stream_response(
+        providers,
+        targets,
+        req_for("test-model"),
+        health,
+    )
+
+    stream = response.body_iterator
+    await stream.__anext__()
+    await stream.aclose()
+
+    stats = health.snapshot()
+
+    assert closed is True
+    assert stats["data"] == []
+    assert stats["overall"] == "unknown"
+
+
+# ---------- Streaming fallback ----------
 @pytest.mark.asyncio
 @respx.mock
 async def test_empty_stream_falls_back_to_next_provider():
@@ -285,6 +327,7 @@ async def test_empty_stream_falls_back_to_next_provider():
             providers,
             targets,
             req_for("chain"),
+            HealthTracker(),
         )
 
         events = [

@@ -1,8 +1,10 @@
 from contextlib import asynccontextmanager
-
+from redis.asyncio import Redis
+from app.config import settings
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-
+from app.provider_health import HealthTracker
+from app.routes_status import router as status_router
 from app.auth import ApiKey, require_api_key
 from app.streaming import stream_response
 from app.logging_setup import setup_logging
@@ -23,28 +25,46 @@ from app.schemas import (
 )
 
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with db_lifespan(app):
-        app.state.providers = {"groq": GroqProvider(), "gemini": GeminiProvider()}
+        redis = None
+
+        if settings.redis_url:
+            redis = Redis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+            )
+            app.state.redis = redis
+
+        app.state.providers = {
+            "groq": GroqProvider(),
+            "gemini": GeminiProvider(),
+        }
         app.state.router = load_router(set(app.state.providers))
+
         try:
             yield
         finally:
             for provider in app.state.providers.values():
                 await provider.aclose()
 
+            if redis is not None:
+                await redis.aclose()
 
 app = FastAPI(
     title="LLM Gateway",
     version="0.1.0",
     lifespan=lifespan,
 )
+app.state.health = HealthTracker()
 setup_logging()
 app.add_middleware(RequestIDMiddleware)
 
 register_error_handlers(app)
 app.include_router(models_router)
+app.include_router(status_router)
 
 
 @app.exception_handler(ProviderError)
@@ -74,13 +94,22 @@ async def chat_completions(
     targets = request.app.state.router.resolve(req.model)
 
     if req.stream:
-        return await stream_response(providers, targets, req)
+        return await stream_response(
+            providers,
+            targets,
+            req,
+            request.app.state.health,
+        )
+
+    async def tracked_chat(target):
+        async with request.app.state.health.track(target.provider):
+            return await providers[target.provider].chat(
+                req.model_copy(update={"model": target.model})
+            )
 
     result, target, fallbacks = await call_with_fallback(
         targets,
-        lambda t: providers[t.provider].chat(
-            req.model_copy(update={"model": t.model})
-        ),
+        tracked_chat,
     )
     response.headers["X-Gateway-Provider"] = target.provider
     response.headers["X-Gateway-Model"] = target.model
