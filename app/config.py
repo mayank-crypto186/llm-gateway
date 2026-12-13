@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     # Path to the model routing YAML. Empty means app/model_routes.yaml.
     model_routes_path: str = ""
     
+        # Circuit breaker (per provider)
+    breaker_enabled: bool = True
+    breaker_failure_threshold: int = 5  # consecutive provider failures that open the circuit
+    breaker_cooldown_seconds: float = 30.0  # how long the circuit stays open
+    breaker_probe_lease_seconds: float = 90.0  # a lost half-open probe is replaced after this
+    
     # extra="ignore" so Person B's POSTGRES_* variables in .env don't cause errors
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

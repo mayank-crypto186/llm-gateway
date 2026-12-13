@@ -183,3 +183,48 @@ The overall status is:
 The Redis client is initialized during application startup when `REDIS_URL` is configured and closed during application shutdown.
 
 A dependency failure should make the instance unready; it should not be treated as an application liveness failure.
+
+
+## Circuit Breaker
+
+- One circuit breaker per provider, shared across all its models.
+- Supports three states: closed, open and half-open.
+- Opens after `BREAKER_FAILURE_THRESHOLD` consecutive provider failures (default: 5).
+- Remains open for `BREAKER_COOLDOWN_SECONDS` (default: 30 seconds).
+- Allows one half-open probe after the cooldown. Success closes the circuit; failure reopens it.
+- Abandoned probes are replaced after `BREAKER_PROBE_LEASE_SECONDS` (default: 90 seconds).
+- Counts retryable provider errors, authentication failures, truncated streams, empty responses and invalid stream data.
+- Excludes client errors, upstream 404 errors, missing API keys, cancellations and circuit-open rejections.
+- Open circuits return HTTP 503 with `provider_circuit_open` and a `Retry-After` header when the circuit-open error reaches the client.
+- Circuit-open errors are non-retryable but fallback-eligible.
+- The breaker wraps individual provider attempts, inside the retry loop and outside the health tracker.
+- Streaming protection covers stream opening and the first chunk.
+- Store failures follow a fail-open policy.
+- State transitions are logged as `breaker_opened`, `breaker_half_open` and `breaker_closed`.
+
+### BreakerStore Contract
+
+The store implements five methods:
+
+- `acquire`
+- `record_success`
+- `record_failure`
+- `release`
+- `snapshot`
+
+Operations must be atomic per provider and use the caller-provided clock value.
+
+The planned Redis implementation will use:
+
+- Key: `cb:{provider}`
+- Fields: `state`, `consecutive_failures`, `opened_at`, `probe_started_at`
+
+All store implementations must pass the shared contract tests in `tests/test_breaker.py`.
+
+### Provider Health Integration
+
+The provider status endpoint can retrieve circuit state using `await app.state.breakers.state_name(provider)`.
+
+Supported states: closed, open, half_open, disabled and unknown.
+
+Redis-backed storage and provider status integration are pending coordination with Person B.

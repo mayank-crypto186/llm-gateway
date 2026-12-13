@@ -1,10 +1,11 @@
-
 import json
 import logging
+from contextlib import nullcontext
 from typing import AsyncIterator
 
 from fastapi.responses import StreamingResponse
 
+from app.breaker import CircuitBreakers, guarded
 from app.providers.base import Provider, ProviderError
 from app.resilience import call_with_fallback
 from app.router import Target
@@ -46,26 +47,30 @@ async def sse_stream(
 
     finally:
         await rest.aclose()
-        logger.info(
-            "SSE stream closed (completed=%s)", completed
-        )
+        logger.info("SSE stream closed (completed=%s)", completed)
 
 
 async def stream_response(
     providers: dict[str, Provider],
     targets: list[Target],
     req: ChatCompletionRequest,
-    health,
+    health=None,
+    breakers: CircuitBreakers | None = None,
 ) -> StreamingResponse:
+    """Open a provider stream (with fallback) and wrap it as an SSE response.
+
+    `health` (the provider health tracker) and `breakers` are optional: when
+    None, that part is skipped. Order of wrapping, outside to inside:
+    fallback -> circuit breaker -> opening the stream -> health tracking.
+    """
 
     async def tracked_stream(target: Target):
         """Track the provider for the entire streaming lifecycle."""
         provider = providers[target.provider]
 
-        async with health.track(target.provider):
-            agen = provider.stream(
-                req.model_copy(update={"model": target.model})
-            )
+        tracking = health.track(target.provider) if health is not None else nullcontext()
+        async with tracking:
+            agen = provider.stream(req.model_copy(update={"model": target.model}))
 
             received_chunk = False
 
@@ -88,8 +93,9 @@ async def stream_response(
     async def open_stream(target: Target):
         """Start a stream and read its first chunk.
 
-        Retries and fallback are allowed only before the first chunk.
-        Once a first chunk is obtained, mid-stream failures are not retried.
+        Retries, the circuit breaker and fallback apply only to this step.
+        Once a first chunk is obtained, mid-stream failures are not retried,
+        counted by the breaker, or redirected.
         """
         agen = tracked_stream(target)
 
@@ -103,7 +109,7 @@ async def stream_response(
 
     (first, agen), target, fallbacks = await call_with_fallback(
         targets,
-        open_stream,
+        guarded(breakers, open_stream),
         extra_fallback_codes=frozenset({
             "stream_truncated",
             "empty_response",

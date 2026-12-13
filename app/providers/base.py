@@ -1,3 +1,4 @@
+
 from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
@@ -15,6 +16,15 @@ from app.schemas import (
 FALLBACK_CODES = {
     "provider_auth_error",
     "missing_api_key",
+    "provider_circuit_open",
+}
+
+# Failures that reflect a provider's health even though retrying them would not help.
+PROVIDER_FAILURE_CODES = {
+    "provider_auth_error",
+    "stream_truncated",
+    "empty_response",
+    "invalid_stream_data",
 }
 
 
@@ -80,7 +90,7 @@ class ProviderError(Exception):
         """True if trying a different provider or model could help.
 
         Eligible by default: retryable errors, bad or missing provider
-        keys, and upstream 404 errors.
+        keys, upstream 404 errors, and open provider circuits.
 
         Empty and truncated streams are handled separately during
         streaming initialization through extra_fallback_codes.
@@ -92,6 +102,18 @@ class ProviderError(Exception):
             or self.code in FALLBACK_CODES
             or self.upstream_status == 404
         )
+
+    @property
+    def counts_against_provider(self) -> bool:
+        """True if this error reflects the provider's health.
+
+        Used by the circuit breaker, and by the health tracker so both agree.
+        Retryable errors (429, 5xx, timeouts, unreachable) and a few output
+        failures count. Client errors (unsupported input, blocked prompts,
+        other 4xx), an upstream 404 (model-specific), a missing key and an open
+        circuit do not.
+        """
+        return self.retryable or self.code in PROVIDER_FAILURE_CODES
 
     def to_dict(self) -> dict:
         """The standard error body sent to clients."""
