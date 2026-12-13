@@ -1,3 +1,4 @@
+
 import json
 import logging
 from typing import AsyncIterator
@@ -54,35 +55,46 @@ async def stream_response(
     providers: dict[str, Provider],
     targets: list[Target],
     req: ChatCompletionRequest,
+    health,
 ) -> StreamingResponse:
 
-    async def open_stream(target: Target):
-        """Start a provider stream and read its first chunk.
-
-        Retries and fallback are allowed only during this step.
-        Once a first chunk is obtained, mid-stream failures
-        are never retried or redirected.
-        """
+    async def tracked_stream(target: Target):
+        """Track the provider for the entire streaming lifecycle."""
         provider = providers[target.provider]
 
-        agen = provider.stream(
-            req.model_copy(update={"model": target.model})
-        )
+        async with health.track(target.provider):
+            agen = provider.stream(
+                req.model_copy(update={"model": target.model})
+            )
+
+            received_chunk = False
+
+            try:
+                async for chunk in agen:
+                    received_chunk = True
+                    yield chunk
+
+                if not received_chunk:
+                    raise ProviderError(
+                        502,
+                        "empty_response",
+                        "Provider returned no data",
+                        False,
+                        provider.name,
+                    )
+            finally:
+                await agen.aclose()
+
+    async def open_stream(target: Target):
+        """Start a stream and read its first chunk.
+
+        Retries and fallback are allowed only before the first chunk.
+        Once a first chunk is obtained, mid-stream failures are not retried.
+        """
+        agen = tracked_stream(target)
 
         try:
             first = await agen.__anext__()
-
-        except StopAsyncIteration:
-            await agen.aclose()
-
-            raise ProviderError(
-                502,
-                "empty_response",
-                "Provider returned no data",
-                False,
-                provider.name,
-            ) from None
-
         except BaseException:
             await agen.aclose()
             raise

@@ -77,13 +77,22 @@ async def chat_completions(
     targets = request.app.state.router.resolve(req.model)
 
     if req.stream:
-        return await stream_response(providers, targets, req)
+        return await stream_response(
+            providers,
+            targets,
+            req,
+            request.app.state.health,
+        )
+
+    async def tracked_chat(target):
+        async with request.app.state.health.track(target.provider):
+            return await providers[target.provider].chat(
+                req.model_copy(update={"model": target.model})
+            )
 
     result, target, fallbacks = await call_with_fallback(
         targets,
-        lambda t: providers[t.provider].chat(
-            req.model_copy(update={"model": t.model})
-        ),
+        tracked_chat,
     )
     response.headers["X-Gateway-Provider"] = target.provider
     response.headers["X-Gateway-Model"] = target.model
