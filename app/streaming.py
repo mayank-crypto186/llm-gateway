@@ -1,12 +1,14 @@
 
+import asyncio
 import json
 import logging
 from typing import AsyncIterator
 
 from fastapi.responses import StreamingResponse
 
+from app.config import settings
 from app.providers.base import Provider, ProviderError
-from app.resilience import call_with_fallback
+from app.resilience import call_with_fallback, call_with_retries
 from app.router import Target
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest
 
@@ -18,15 +20,29 @@ def sse(data: str) -> str:
     return f"data: {data}\n\n"
 
 
+def should_record_breaker_failure(err: ProviderError) -> bool:
+    """Decide whether a provider error should count toward opening the breaker."""
+    return (
+        err.code != "circuit_breaker_open"
+        and (
+            err.retryable
+            or err.code in {
+                "provider_auth_error",
+                "missing_api_key",
+                "stream_truncated",
+                "empty_response",
+            }
+            or err.upstream_status is not None
+        )
+    )
+
+
 async def sse_stream(
     first: ChatCompletionChunk,
     rest: AsyncIterator[ChatCompletionChunk],
+    upstream=None,
 ):
-    """Turn provider chunks into SSE text.
-
-    Always close the upstream stream on completion,
-    provider failure, or client disconnection.
-    """
+    """Send chunks and close the upstream stream."""
     completed = False
 
     try:
@@ -38,17 +54,17 @@ async def sse_stream(
         yield sse("[DONE]")
         completed = True
 
-    except ProviderError as e:
-        # Headers have already been sent.
-        # Report the failure without retrying or falling back.
-        # Do not send [DONE] for an incomplete stream.
-        yield sse(json.dumps(e.to_dict()))
+    except ProviderError as err:
+        yield sse(json.dumps(err.to_dict()))
 
     finally:
-        await rest.aclose()
-        logger.info(
-            "SSE stream closed (completed=%s)", completed
-        )
+        try:
+            await rest.aclose()
+        finally:
+            if upstream is not None:
+                await upstream.aclose()
+
+        logger.info("SSE stream closed (completed=%s)", completed)
 
 
 async def stream_response(
@@ -56,54 +72,141 @@ async def stream_response(
     targets: list[Target],
     req: ChatCompletionRequest,
     health,
+    breaker_store=None,
 ) -> StreamingResponse:
 
-    async def tracked_stream(target: Target):
-        """Track the provider for the entire streaming lifecycle."""
+    async def open_stream(target: Target):
+        """Open a provider stream and obtain its first chunk."""
+
         provider = providers[target.provider]
 
-        async with health.track(target.provider):
-            agen = provider.stream(
-                req.model_copy(update={"model": target.model})
-            )
+        async def provider_stream():
+            """Track provider health for the entire stream lifecycle."""
 
-            received_chunk = False
+            received = False
+
+            async with health.track(target.provider):
+                agen = provider.stream(
+                    req.model_copy(update={"model": target.model})
+                )
+
+                try:
+                    async for chunk in agen:
+                        received = True
+                        yield chunk
+
+                    if not received:
+                        raise ProviderError(
+                            502,
+                            "empty_response",
+                            "Provider returned an empty stream",
+                            retryable=False,
+                            provider=target.provider,
+                        )
+
+                finally:
+                    await agen.aclose()
+
+        async def start():
+            agen = provider_stream()
 
             try:
-                async for chunk in agen:
-                    received_chunk = True
-                    yield chunk
-
-                if not received_chunk:
-                    raise ProviderError(
-                        502,
-                        "empty_response",
-                        "Provider returned no data",
-                        False,
-                        provider.name,
-                    )
-            finally:
+                first = await agen.__anext__()
+                return first, agen
+            except BaseException:
                 await agen.aclose()
+                raise
 
-    async def open_stream(target: Target):
-        """Start a stream and read its first chunk.
+        return await call_with_retries(
+            start,
+            provider=target.provider,
+        )
 
-        Retries and fallback are allowed only before the first chunk.
-        Once a first chunk is obtained, mid-stream failures are not retried.
-        """
-        agen = tracked_stream(target)
+    async def attempt(target: Target):
+        """Check breaker permission before opening a provider stream."""
+
+        if breaker_store is not None:
+            decision = await breaker_store.allow(
+                target.provider,
+                cooldown_s=settings.breaker_cooldown_seconds,
+                max_probes=settings.breaker_max_probes,
+            )
+
+            if not decision.allowed:
+                raise ProviderError(
+                    503,
+                    "circuit_breaker_open",
+                    f"Circuit breaker is {decision.state} for provider {target.provider}",
+                    retryable=False,
+                    provider=target.provider,
+                )
 
         try:
-            first = await agen.__anext__()
-        except BaseException:
-            await agen.aclose()
+            first, upstream = await open_stream(target)
+
+        except ProviderError as err:
+            if (
+                breaker_store is not None
+                and should_record_breaker_failure(err)
+            ):
+                await breaker_store.record_failure(
+                    target.provider,
+                    threshold=settings.breaker_failure_threshold,
+                )
             raise
 
-        return first, agen
+        except Exception:
+            if breaker_store is not None:
+                await breaker_store.record_failure(
+                    target.provider,
+                    threshold=settings.breaker_failure_threshold,
+                )
+            raise
 
-    (first, agen), target, fallbacks = await call_with_fallback(
+        async def tracked_stream():
+            """Track breaker state until the complete stream finishes."""
+
+            completed = False
+
+            try:
+                async for chunk in upstream:
+                    yield chunk
+
+                completed = True
+
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+
+            except ProviderError as err:
+                if (
+                    breaker_store is not None
+                    and should_record_breaker_failure(err)
+                ):
+                    await breaker_store.record_failure(
+                        target.provider,
+                        threshold=settings.breaker_failure_threshold,
+                    )
+                raise
+
+            except Exception:
+                if breaker_store is not None:
+                    await breaker_store.record_failure(
+                        target.provider,
+                        threshold=settings.breaker_failure_threshold,
+                    )
+                raise
+
+            finally:
+                await upstream.aclose()
+
+                if completed and breaker_store is not None:
+                    await breaker_store.record_success(target.provider)
+
+        return first, tracked_stream(), upstream
+
+    (first, rest, upstream), target, fallbacks = await call_with_fallback(
         targets,
-        open_stream,
+        attempt,
         extra_fallback_codes=frozenset({
             "stream_truncated",
             "empty_response",
@@ -111,7 +214,7 @@ async def stream_response(
     )
 
     return StreamingResponse(
-        sse_stream(first, agen),
+        sse_stream(first, rest, upstream),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

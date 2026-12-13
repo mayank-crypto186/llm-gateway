@@ -1,12 +1,10 @@
+
 """Operational endpoints.
 
-GET /health               liveness: the process is up (no dependencies checked). Person A's route.
-GET /ready                readiness: Postgres (and Redis, when configured) respond. No auth.
-GET /v1/providers/status  per-provider health. Needs an API key.
-
-Liveness vs readiness: a failing liveness check means "restart me"; a failing readiness check means
-"don't send me traffic yet". Mixing them up causes restart loops when a database blips.
+GET /ready                checks Postgres and Redis.
+GET /v1/providers/status  per-provider health and circuit-breaker state.
 """
+
 import asyncio
 
 from fastapi import APIRouter, Depends, Request
@@ -25,22 +23,65 @@ async def _check(coro) -> str:
         return "ok"
     except asyncio.TimeoutError:
         return "timeout"
-    except Exception as exc:  # noqa: BLE001 - any failure means "not ready"
+    except Exception as exc:  # noqa: BLE001
         return f"error: {type(exc).__name__}"
 
 
 @router.get("/ready")
 async def ready(request: Request):
-    checks = {"postgres": await _check(request.app.state.db_pool.fetchval("SELECT 1"))}
-    redis = getattr(request.app.state, "redis", None)
-    checks["redis"] = await _check(redis.ping()) if redis is not None else "not_configured"
+    checks = {
+        "postgres": await _check(
+            request.app.state.db_pool.fetchval("SELECT 1")
+        )
+    }
 
-    failed = [name for name, result in checks.items() if result not in ("ok", "not_configured")]
-    body = {"status": "not_ready" if failed else "ready", "checks": checks}
-    return JSONResponse(status_code=503 if failed else 200, content=body)
+    redis = getattr(request.app.state, "redis", None)
+    checks["redis"] = (
+        await _check(redis.ping())
+        if redis is not None
+        else "not_configured"
+    )
+
+    failed = [
+        name
+        for name, result in checks.items()
+        if result not in ("ok", "not_configured")
+    ]
+
+    body = {
+        "status": "not_ready" if failed else "ready",
+        "checks": checks,
+    }
+
+    return JSONResponse(
+        status_code=503 if failed else 200,
+        content=body,
+    )
+
+
 
 
 @router.get("/v1/providers/status")
-async def providers_status(request: Request, _: ApiKey = Depends(require_api_key)):
+async def providers_status(
+    request: Request,
+    _: ApiKey = Depends(require_api_key),
+):
     tracker: HealthTracker = request.app.state.health
-    return tracker.snapshot()
+    result = tracker.snapshot()
+
+    breaker_store = getattr(
+        request.app.state,
+        "breaker_store",
+        None,
+    )
+
+    for provider_details in result["data"]:
+        provider = provider_details["provider"]
+
+        if breaker_store is not None:
+            breaker = await breaker_store.get(provider)
+            provider_details["breaker_state"] = breaker["state"]
+        else:
+            provider_details["breaker_state"] = "unknown"
+
+    return result

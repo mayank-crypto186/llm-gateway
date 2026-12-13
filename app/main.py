@@ -1,8 +1,11 @@
+
 from contextlib import asynccontextmanager
+
 from redis.asyncio import Redis
 from app.config import settings
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+
 from app.provider_health import HealthTracker
 from app.routes_status import router as status_router
 from app.auth import ApiKey, require_api_key
@@ -17,13 +20,9 @@ from app.providers.groq import GroqProvider
 from app.resilience import call_with_fallback
 from app.router import load_router
 from app.routes_models import router as models_router
-from app.schemas import (
-    ChatCompletionRequest,
-    ChatCompletionResponse,
-    ErrorBody,
-    ErrorResponse,
-)
+from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
+from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
 
 
 @asynccontextmanager
@@ -35,13 +34,22 @@ async def lifespan(app: FastAPI):
             redis = Redis.from_url(
                 settings.redis_url,
                 decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.5,
+                health_check_interval=30,
             )
             app.state.redis = redis
+
+            if hasattr(redis, "register_script"):
+                app.state.breaker_store = FailOpenBreakerStore(
+                    RedisBreakerStore(redis)
+                )
 
         app.state.providers = {
             "groq": GroqProvider(),
             "gemini": GeminiProvider(),
         }
+
         app.state.router = load_router(set(app.state.providers))
 
         try:
@@ -53,12 +61,15 @@ async def lifespan(app: FastAPI):
             if redis is not None:
                 await redis.aclose()
 
+
 app = FastAPI(
     title="LLM Gateway",
     version="0.1.0",
     lifespan=lifespan,
 )
+
 app.state.health = HealthTracker()
+
 setup_logging()
 app.add_middleware(RequestIDMiddleware)
 
@@ -95,11 +106,16 @@ async def chat_completions(
 
     if req.stream:
         return await stream_response(
-            providers,
-            targets,
-            req,
-            request.app.state.health,
-        )
+        providers,
+        targets,
+        req,
+        request.app.state.health,
+        breaker_store=getattr(
+            request.app.state,
+            "breaker_store",
+            None,
+        ),
+    )
 
     async def tracked_chat(target):
         async with request.app.state.health.track(target.provider):
@@ -110,8 +126,15 @@ async def chat_completions(
     result, target, fallbacks = await call_with_fallback(
         targets,
         tracked_chat,
+        breaker_store=getattr(
+            request.app.state,
+            "breaker_store",
+            None,
+        ),
     )
+
     response.headers["X-Gateway-Provider"] = target.provider
     response.headers["X-Gateway-Model"] = target.model
     response.headers["X-Gateway-Fallbacks"] = str(fallbacks)
+
     return result
