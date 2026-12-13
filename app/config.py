@@ -20,7 +20,10 @@ class Settings(BaseSettings):
     retry_max_retries: int = 2  # retries after the first attempt (3 attempts total)
     retry_base_delay: float = 0.5  # seconds; the backoff ceiling doubles each retry
     retry_max_delay: float = 8.0  # cap for one wait, and the longest Retry-After honored
-
+    
+    # Path to the model routing YAML. Empty means app/model_routes.yaml.
+    model_routes_path: str = ""
+    
     # extra="ignore" so Person B's POSTGRES_* variables in .env don't cause errors
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
