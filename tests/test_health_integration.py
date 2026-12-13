@@ -6,7 +6,8 @@ import httpx
 import pytest
 import pytest_asyncio
 import respx
-
+from fastapi import FastAPI
+from app import main
 from app.main import app, require_api_key
 from app.provider_health import HealthTracker
 from app.providers.gemini import GeminiProvider
@@ -254,6 +255,27 @@ async def test_health_tracks_provider_failure(client):
     assert health["last_error"] is not None
 
 
+# 4. Client-side validation errors must not affect provider health
+@pytest.mark.asyncio
+@respx.mock
+async def test_health_ignores_client_validation_error(client):
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "gemini-e2e",
+            "messages": [
+                {"role": "tool", "content": "invalid role"}
+            ],
+        },
+    )
+
+    assert response.status_code == 400
+
+    health = get_provider_health("gemini")
+
+    # The request was rejected locally before reaching Gemini.
+    assert health is None
+
 # 4. Each retry attempt is counted separately
 @pytest.mark.asyncio
 @respx.mock
@@ -291,3 +313,70 @@ async def test_health_counts_each_retry_attempt(client, monkeypatch):
     assert health["window"]["calls"] == 2
     assert health["window"]["errors"] == 1
     assert health["consecutive_failures"] == 0
+
+
+# 5. Redis client is initialized and closed by application lifespan
+@pytest.mark.asyncio
+async def test_lifespan_initializes_and_closes_redis(monkeypatch):
+    redis_client = None
+
+    class FakeRedis:
+        @classmethod
+        def from_url(cls, url, **kwargs):
+            nonlocal redis_client
+            redis_client = cls()
+            redis_client.url = url
+            redis_client.closed = False
+            return redis_client
+
+        async def aclose(self):
+            self.closed = True
+
+    class FakeProvider:
+        async def aclose(self):
+            pass
+
+    @asynccontextmanager
+    async def fake_db_lifespan(app):
+        app.state.db_pool = object()
+        yield
+
+    monkeypatch.setattr(main, "db_lifespan", fake_db_lifespan)
+    monkeypatch.setattr(main, "Redis", FakeRedis)
+    monkeypatch.setattr(main, "GroqProvider", FakeProvider)
+    monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    monkeypatch.setattr(main, "load_router", lambda providers: object())
+    monkeypatch.setattr(settings, "redis_url", "redis://localhost:6379/0")
+
+    test_app = FastAPI()
+
+    async with main.lifespan(test_app):
+        assert test_app.state.redis is redis_client
+        assert redis_client.url == "redis://localhost:6379/0"
+        assert redis_client.closed is False
+
+    assert redis_client.closed is True
+
+
+# 6. Redis client is not created when Redis is unconfigured
+@pytest.mark.asyncio
+async def test_lifespan_skips_redis_when_not_configured(monkeypatch):
+    class FakeProvider:
+        async def aclose(self):
+            pass
+
+    @asynccontextmanager
+    async def fake_db_lifespan(app):
+        app.state.db_pool = object()
+        yield
+
+    monkeypatch.setattr(main, "db_lifespan", fake_db_lifespan)
+    monkeypatch.setattr(main, "GroqProvider", FakeProvider)
+    monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    monkeypatch.setattr(main, "load_router", lambda providers: object())
+    monkeypatch.setattr(settings, "redis_url", "")
+
+    test_app = FastAPI()
+
+    async with main.lifespan(test_app):
+        assert not hasattr(test_app.state, "redis")

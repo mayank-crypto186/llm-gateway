@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
-
+from redis.asyncio import Redis
+from app.config import settings
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from app.provider_health import HealthTracker
@@ -24,17 +25,33 @@ from app.schemas import (
 )
 
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with db_lifespan(app):
-        app.state.providers = {"groq": GroqProvider(), "gemini": GeminiProvider()}
+        redis = None
+
+        if settings.redis_url:
+            redis = Redis.from_url(
+                settings.redis_url,
+                decode_responses=True,
+            )
+            app.state.redis = redis
+
+        app.state.providers = {
+            "groq": GroqProvider(),
+            "gemini": GeminiProvider(),
+        }
         app.state.router = load_router(set(app.state.providers))
+
         try:
             yield
         finally:
             for provider in app.state.providers.values():
                 await provider.aclose()
 
+            if redis is not None:
+                await redis.aclose()
 
 app = FastAPI(
     title="LLM Gateway",

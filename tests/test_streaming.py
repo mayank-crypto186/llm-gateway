@@ -1,6 +1,6 @@
 
 import json
-
+import asyncio
 import httpx
 import pytest
 import respx
@@ -242,6 +242,44 @@ async def test_sse_stream_closes_upstream_when_consumer_stops_early():
     await stream.__anext__()
     await stream.aclose()
     assert closed
+
+
+# ---------- Health tracking and cancellation ----------
+@pytest.mark.asyncio
+async def test_stream_cancellation_does_not_affect_provider_health():
+    health = HealthTracker()
+    closed = False
+
+    class FakeProvider:
+        name = "fake"
+
+        async def stream(self, req):
+            nonlocal closed
+            try:
+                yield mk("first")
+                await asyncio.Event().wait()
+            finally:
+                closed = True
+
+    providers = {"groq": FakeProvider()}
+    targets = [Target("groq", "test-model")]
+
+    response = await stream_response(
+        providers,
+        targets,
+        req_for("test-model"),
+        health,
+    )
+
+    stream = response.body_iterator
+    await stream.__anext__()
+    await stream.aclose()
+
+    stats = health.snapshot()
+
+    assert closed is True
+    assert stats["data"] == []
+    assert stats["overall"] == "unknown"
 
 
 # ---------- Streaming fallback ----------
