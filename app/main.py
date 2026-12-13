@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.auth import ApiKey, require_api_key
@@ -12,7 +12,8 @@ from app.errors import register_error_handlers
 from app.providers.base import ProviderError
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
-from app.resilience import call_with_retries
+from app.resilience import call_with_fallback
+from app.router import load_router
 from app.routes_models import router as models_router
 from app.schemas import (
     ChatCompletionRequest,
@@ -26,6 +27,7 @@ from app.schemas import (
 async def lifespan(app: FastAPI):
     async with db_lifespan(app):
         app.state.providers = {"groq": GroqProvider(), "gemini": GeminiProvider()}
+        app.state.router = load_router(set(app.state.providers))
         try:
             yield
         finally:
@@ -52,11 +54,6 @@ async def provider_error_handler(request: Request, exc: ProviderError):
         content=exc.to_dict(),
     )
 
-def pick_provider(request: Request, model: str):
-    # Temporary rule: gemini* models go to Gemini, everything else to Groq.
-    key = "gemini" if model.lower().startswith("gemini") else "groq"
-    return request.app.state.providers[key]
-
 
 @app.get("/health")
 async def health():
@@ -70,11 +67,22 @@ async def health():
 async def chat_completions(
     req: ChatCompletionRequest,
     request: Request,
+    response: Response,
     _: ApiKey = Depends(require_api_key),
 ):
-    provider = pick_provider(request, req.model)
+    providers = request.app.state.providers
+    targets = request.app.state.router.resolve(req.model)
+
     if req.stream:
-        return await stream_response(provider, req)
-    return await call_with_retries(
-        lambda: provider.chat(req), provider=provider.name
+        return await stream_response(providers, targets, req)
+
+    result, target, fallbacks = await call_with_fallback(
+        targets,
+        lambda t: providers[t.provider].chat(
+            req.model_copy(update={"model": t.model})
+        ),
     )
+    response.headers["X-Gateway-Provider"] = target.provider
+    response.headers["X-Gateway-Model"] = target.model
+    response.headers["X-Gateway-Fallbacks"] = str(fallbacks)
+    return result

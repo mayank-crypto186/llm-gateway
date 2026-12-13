@@ -1,4 +1,3 @@
-
 """Auth tests use fake DB pools, so they run without Postgres."""
 
 from decimal import Decimal
@@ -12,6 +11,7 @@ from app.auth import ApiKey, require_api_key
 from app.errors import register_error_handlers
 from app.main import app as gateway_app
 from app.routes_models import router as models_router
+from app.router import build_router
 from app.schemas import ChatCompletionResponse, Choice, ResponseMessage
 from app.security import generate_api_key, hash_api_key
 
@@ -81,6 +81,22 @@ def setup():
 
     pool = FakePool()
     app.state.db_pool = pool
+
+    app.state.router = build_router(
+        {
+            "models": {
+                "gemini-test": "gemini",
+                "llama-test": "groq",
+            },
+            "groups": {
+                "default": [
+                    {"provider": "gemini", "model": "gemini-test"},
+                    {"provider": "groq", "model": "llama-test"},
+                ]
+            },
+        },
+        {"gemini", "groq"},
+    )
 
     return TestClient(app), pool
 

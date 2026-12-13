@@ -6,14 +6,28 @@ import pytest
 import pytest_asyncio
 import respx
 
+from app.config import settings
 from app.main import app, require_api_key
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
-from app.config import settings
+from app.router import build_router
+
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_PATH = "/v1beta/models/gemini-e2e"
 SSE_HEADERS = {"content-type": "text/event-stream"}
+
+_503 = {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}}
+
+E2E_ROUTES = {
+    "models": {"gemini-e2e": "gemini", "llama-e2e": "groq"},
+    "groups": {
+        "e2e-chain": [
+            {"provider": "gemini", "model": "gemini-e2e"},
+            {"provider": "groq", "model": "llama-e2e"},
+        ]
+    },
+}
 
 
 # ---------- app/client setup ----------
@@ -29,6 +43,7 @@ async def make_client(authenticated: bool):
         "groq": GroqProvider(api_key="test-groq-key", base_url=GROQ_BASE),
         "gemini": GeminiProvider(api_key="test-gemini-key", base_url=GEMINI_BASE),
     }
+    app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
     if authenticated:
         app.dependency_overrides[require_api_key] = lambda: object()
     try:
@@ -238,9 +253,8 @@ async def test_stream_that_ends_early_reports_error_without_done(client):
 @pytest.mark.asyncio
 @respx.mock
 async def test_provider_503_before_stream_returns_json_error(client):
-    err = {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}}
     respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
-        return_value=httpx.Response(503, json=err)
+        return_value=httpx.Response(503, json=_503)
     )
     resp = await client.post(
         "/v1/chat/completions",
@@ -269,9 +283,9 @@ async def test_missing_model_is_rejected(client):
     resp = await client.post("/v1/chat/completions", json={"messages": messages()})
     # Person B's error handlers may map validation errors to 400 or 422.
     assert resp.status_code in (400, 422)
-_503 = {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}}
 
 
+# ---------- retries ----------
 @pytest.mark.asyncio
 @respx.mock
 async def test_non_streaming_request_is_retried_after_a_503(client):
@@ -339,3 +353,278 @@ async def test_stream_is_retried_before_the_first_chunk(client):
     assert stream_text(events) == "Hello"
     assert events[-1] == "[DONE]"
     assert route.call_count == 2
+
+
+# ---------- fallback ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_group_falls_back_to_the_next_provider(client):
+    gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body("From the fallback"))
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "e2e-chain", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "From the fallback"
+    assert resp.headers["x-gateway-provider"] == "groq"
+    assert resp.headers["x-gateway-fallbacks"] == "1"
+    assert gemini.call_count == settings.retry_max_retries + 1  # retried first
+    assert groq.call_count == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_client_error_in_a_group_does_not_fall_back(client):
+    err = {"error": {"code": 400, "message": "bad", "status": "INVALID_ARGUMENT"}}
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(400, json=err)
+    )
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "e2e-chain", "messages": messages()}
+    )
+    assert resp.status_code == 400
+    assert not groq.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_all_providers_failing_returns_the_last_error(client):
+    gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(503, json={"error": {"message": "down"}})
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "e2e-chain", "messages": messages()}
+    )
+    assert resp.status_code == 502
+    body = resp.json()["error"]
+    assert body["code"] == "provider_error"
+    assert body["provider"] == "groq"  # the last provider tried
+    assert gemini.called and groq.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_falls_back_before_the_first_chunk(client):
+    gemini = respx.route(
+        method="POST", path=f"{GEMINI_PATH}:streamGenerateContent"
+    ).mock(return_value=httpx.Response(503, json=_503))
+    body = sse_body(
+        groq_event("Hel"), groq_event("lo"), groq_event(None, "stop"), "[DONE]"
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "e2e-chain", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "groq"
+    assert resp.headers["x-gateway-fallbacks"] == "1"
+    events = parse_sse(resp.text)
+    assert stream_text(events) == "Hello"
+    assert events[-1] == "[DONE]"
+    assert gemini.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_unknown_model_is_404_and_reaches_no_provider(client):
+    gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body())
+    )
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "no-such-model", "messages": messages()}
+    )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "model_not_found"
+    assert not gemini.called and not groq.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_direct_model_still_works_with_no_fallbacks(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Direct"))
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "gemini"
+    assert resp.headers["x-gateway-fallbacks"] == "0"
+
+@pytest.mark.asyncio
+async def test_models_matches_routing_config(client):
+    resp = await client.get("/v1/models")
+
+    assert resp.status_code == 200
+
+    data = resp.json()
+    assert data["object"] == "list"
+
+    ids = [model["id"] for model in data["data"]]
+
+    assert ids == app.state.router.names()
+    assert set(ids) == {
+        "gemini-e2e",
+        "llama-e2e",
+        "e2e-chain",
+    }
+
+    for model_id in ids:
+        assert app.state.router.resolve(model_id)
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_fallback_on_truncated_before_first_chunk(client):
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:streamGenerateContent",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=b"",
+            headers=SSE_HEADERS,
+        )
+    )
+
+    body = sse_body(
+        groq_event("Recovered"),
+        groq_event(None, "stop"),
+        "[DONE]",
+    )
+
+    groq = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=body,
+            headers=SSE_HEADERS,
+        )
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+            "stream": True,
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "groq"
+    assert resp.headers["x-gateway-model"] == "llama-e2e"
+    assert resp.headers["x-gateway-fallbacks"] == "1"
+
+    events = parse_sse(resp.text)
+
+    assert stream_text(events) == "Recovered"
+    assert events[-1] == "[DONE]"
+    assert gemini.call_count == 1
+    assert groq.call_count == 1
+@pytest.mark.asyncio
+@respx.mock
+async def test_stream_does_not_fall_back_after_first_chunk(client):
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:streamGenerateContent",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(gemini_event("Partial")),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    groq = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(
+                groq_event("Fallback"),
+                groq_event(None, "stop"),
+                "[DONE]",
+            ),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+            "stream": True,
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "gemini"
+    assert resp.headers["x-gateway-fallbacks"] == "0"
+
+    events = parse_sse(resp.text)
+
+    assert stream_text(events) == "Partial"
+    assert "[DONE]" not in events
+    assert json.loads(events[-1])["error"]["code"] == "stream_truncated"
+
+    assert gemini.call_count == 1
+    assert not groq.called
+@pytest.mark.asyncio
+@respx.mock
+async def test_all_streaming_targets_fail(client):
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:streamGenerateContent",
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=b"",
+            headers=SSE_HEADERS,
+        )
+    )
+
+    groq = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body("[DONE]"),
+            headers=SSE_HEADERS,
+        )
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+            "stream": True,
+        },
+    )
+
+    assert resp.status_code == 502
+    assert resp.headers["content-type"].startswith("application/json")
+
+    error = resp.json()["error"]
+
+    assert error["code"] == "empty_response"
+    assert error["provider"] == "groq"
+    assert gemini.call_count == 1
+    assert groq.call_count == 1
