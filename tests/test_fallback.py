@@ -135,6 +135,7 @@ async def test_fallback_is_logged(caplog):
         (err(), True),  # retryable
         (err("provider_auth_error", 502, False, 401), True),
         (ProviderError(500, "missing_api_key", "x", False), True),
+        (ProviderError(503, "provider_circuit_open", "x", False), True),
         (ProviderError(404, "provider_bad_request", "x", False, "p", 404), True),
         (ProviderError(400, "provider_bad_request", "x", False, "p", 400), False),
         (ProviderError(400, "unsupported_content", "x", False), False),

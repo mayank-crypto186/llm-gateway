@@ -18,6 +18,71 @@ See `app/providers/base.py`. Owner: Person A.
 - `cache:exact:{hash}` — exact-match cache (Person A)
 - `cache:sem:{id}` — semantic cache entries (Person A)
 
+## Circuit breaker store
+
+`app/breaker.py` defines the shared `BreakerStore` protocol. All methods are
+asynchronous, and state changes must be atomic per provider:
+
+```text
+class BreakerStore(Protocol):
+    async def acquire(
+        self, provider: str, cfg: BreakerConfig, now: float
+    ) -> Permit: ...
+    async def record_success(
+        self, provider: str, cfg: BreakerConfig, now: float,
+        probe_id: str | None,
+    ) -> Change: ...
+    async def record_failure(
+        self, provider: str, cfg: BreakerConfig, now: float,
+        probe_id: str | None,
+    ) -> Change: ...
+    async def release(
+        self, provider: str, probe_id: str | None
+    ) -> None: ...
+    async def snapshot(
+        self, provider: str, cfg: BreakerConfig, now: float
+    ) -> BreakerSnapshot: ...
+```
+
+The in-memory store is process-local. `RedisBreakerStore` stores shared state
+at `cb:{provider}`, so gateway instances using the same Redis database observe
+the same provider breaker state. Redis acquire, success, failure, and release
+transitions run as atomic Lua scripts. Snapshot reads are also performed by a
+Lua script.
+
+The caller supplies `now` to acquire, success, failure, and snapshot. Redis
+does not substitute its server clock: cooldowns, probe leases, and `retry_in`
+are calculated from those supplied timestamps. Python generates a UUID probe
+candidate for each acquire. The acquire Lua script atomically grants the
+half-open permit and stores its candidate as the active `probe_id`. Success,
+failure, and release operations validate that ID against the active lease. Once
+a replacement ID is stored, operations carrying the old ID cannot alter the
+replacement probe's state or lease.
+
+Redis breaker keys have a one-hour TTL. Acquire refreshes the TTL, including
+denied acquires. Accepted closed-state success/failure operations, probe
+success/failure operations, and owner releases also refresh it. Snapshot reads
+and stale operations that make no change do not refresh it.
+
+The request path is fail-open: if Redis operations fail, the breaker allows
+provider requests and logs the store error. A failed status snapshot is
+reported as `unknown`; readiness independently reports configured Redis as
+unavailable and returns not-ready.
+
+### Breaker states
+
+- `closed`: requests are allowed and provider failures are counted toward the
+  configured threshold.
+- `open`: requests are rejected until the cooldown elapses.
+- `half_open`: after cooldown, one leased probe is allowed at a time. If its
+  lease expires, another probe can acquire a new ID.
+- `unknown`: breaker state could not be obtained, or no breaker store is
+  configured for the status endpoint.
+- `disabled`: breaker configuration is disabled and a store is configured.
+
+`unknown` and `disabled` are status/reporting values; they are not values in
+the breaker state enum.
+
 ## Postgres schema
 
 `api_keys`: id, key_hash, name, created_at, revoked, rpm_limit, daily_budget, monthly_budget
@@ -37,7 +102,7 @@ Adapters raise:
 | Provider 5xx | 502 | provider_error | api_error | yes |
 | Provider 408/504 or network timeout | 504 | provider_timeout | timeout_error | yes |
 | Connection failure | 502 | provider_unreachable | api_error | yes |
-| Provider 4xx (other) | same | provider_bad_request | invalid_request_error | no (409 yes) |
+| Provider 4xx (other than 401/403, 408, or 429) | same | provider_bad_request | invalid_request_error | no |
 | Stream ended early | 502 | stream_truncated | api_error | no |
 | Unsupported input (image, tool role, n>1) | 400 | unsupported_* | invalid_request_error | no |
 
@@ -70,9 +135,9 @@ Timeouts (environment variables, seconds):
 
 ## Retry policy
 
-- Applies to provider calls made by `/v1/chat/completions`, wrapped by `call_with_retries` in `app/resilience.py`.
+- Applies to provider calls made by `/v1/chat/completions`. `call_with_fallback()` owns provider selection and fallback; for each target it delegates retry attempts to `call_with_retries()` in `app/resilience.py`.
 - Retried: errors with `retryable=true` (429, 5xx, timeouts, connection failures).
-- Never retried: 4xx client errors, auth errors, unsupported input, stream_truncated.
+- Never retried: other 4xx client errors (including upstream 409), auth errors, unsupported input, stream_truncated.
 - Backoff: exponential with full jitter. Wait before retry n is a random value between 0 and `min(RETRY_MAX_DELAY, RETRY_BASE_DELAY * 2^n)`.
 - `Retry-After` (numeric seconds) raises the wait. If it exceeds `RETRY_MAX_DELAY`, the gateway stops retrying and returns the error.
 - Streaming: retried only before the first chunk is sent. Failures after that are never retried.
@@ -100,8 +165,10 @@ The context manager:
 - Uses the `ProviderError.code` as the recorded error when available.
 - Maps generic timeouts to `provider_timeout`.
 - Maps other unexpected exceptions to `provider_error`.
-- Does not count locally generated client-side 4xx validation errors as provider failures.
-- Counts upstream errors, including upstream 4xx responses, as provider failures.
+- Does not count locally generated client-side errors, missing API keys, or circuit-open rejections as provider calls or provider failures.
+- Counts retryable provider errors and the configured non-retryable provider failure codes as provider failures.
+- Records any non-failure `ProviderError` with an `upstream_status` as a neutral provider call. This includes upstream 400 and 404 responses: they increment `total_calls` and rolling-window `calls`, but not errors or consecutive failures, and they do not contribute successful latency samples.
+- Excludes locally generated errors without an `upstream_status` from provider-call metrics.
 - Excludes `asyncio.CancelledError` and `GeneratorExit` from provider failure statistics.
 
 For streaming calls, tracking covers the provider stream lifecycle. A client disconnect or cancellation must close the upstream stream without recording a provider failure.
@@ -156,7 +223,11 @@ The overall status is:
 - Requires API-key authentication.
 - Returns the overall status and per-provider statistics.
 - Provider statistics are maintained in memory by each application instance.
-- `breaker_state` remains `null` until circuit-breaker integration is implemented.
+- Preserves the existing health snapshot response structure and adds
+  `breaker_state` for each provider already present in the health snapshot.
+- Reports `closed`, `open`, or `half_open` from the configured store. Reports
+  `unknown` if no breaker store is configured or snapshotting fails. Reports
+  `disabled` when a store is configured but breaker configuration is disabled.
 
 ## Health and readiness endpoints (Week 2 Day 3)
 
@@ -179,6 +250,12 @@ The overall status is:
 - Returns `redis: not_configured` only when `REDIS_URL` is empty.
 - Does not require API-key authentication.
 - Uses a one-second timeout for each dependency check.
+
+Readiness checks PostgreSQL and Redis independently of circuit-breaker status.
+When Redis is configured but unavailable, `/ready` returns not-ready even
+though provider requests use the breaker fail-open behavior. If Redis is not
+configured, its check is `not_configured` and does not by itself make the
+instance unready.
 
 The Redis client is initialized during application startup when `REDIS_URL` is configured and closed during application shutdown.
 

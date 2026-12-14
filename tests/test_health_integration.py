@@ -224,12 +224,12 @@ async def test_health_tracks_provider_failure(client):
         f"{GEMINI_PATH}:generateContent"
     ).mock(
         return_value=httpx.Response(
-            400,
+            401,
             json={
                 "error": {
-                    "code": 400,
-                    "message": "Bad request",
-                    "status": "INVALID_ARGUMENT",
+                    "code": 401,
+                    "message": "Invalid API key",
+                    "status": "UNAUTHENTICATED",
                 }
             },
         )
@@ -243,7 +243,7 @@ async def test_health_tracks_provider_failure(client):
         },
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 502
 
     health = get_provider_health("gemini")
 

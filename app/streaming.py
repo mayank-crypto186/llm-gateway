@@ -1,14 +1,13 @@
 
-import asyncio
 import json
 import logging
 from typing import AsyncIterator
 
 from fastapi.responses import StreamingResponse
 
-from app.config import settings
+from app.breaker import BreakerConfig, CircuitBreakers
 from app.providers.base import Provider, ProviderError
-from app.resilience import call_with_fallback, call_with_retries
+from app.resilience import call_with_fallback
 from app.router import Target
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest
 
@@ -18,23 +17,6 @@ logger = logging.getLogger("uvicorn.error")
 def sse(data: str) -> str:
     """Format one Server-Sent Event."""
     return f"data: {data}\n\n"
-
-
-def should_record_breaker_failure(err: ProviderError) -> bool:
-    """Decide whether a provider error should count toward opening the breaker."""
-    return (
-        err.code != "circuit_breaker_open"
-        and (
-            err.retryable
-            or err.code in {
-                "provider_auth_error",
-                "missing_api_key",
-                "stream_truncated",
-                "empty_response",
-            }
-            or err.upstream_status is not None
-        )
-    )
 
 
 async def sse_stream(
@@ -74,6 +56,14 @@ async def stream_response(
     health,
     breaker_store=None,
 ) -> StreamingResponse:
+    breakers = (
+        CircuitBreakers(
+            store=breaker_store,
+            config=BreakerConfig.from_settings(),
+        )
+        if breaker_store is not None
+        else None
+    )
 
     async def open_stream(target: Target):
         """Open a provider stream and obtain its first chunk."""
@@ -107,8 +97,30 @@ async def stream_response(
                 finally:
                     await agen.aclose()
 
+        async def guarded_stream():
+            """Hold the breaker permit for the full provider stream."""
+            if breakers is None:
+                source = provider_stream()
+                try:
+                    async for chunk in source:
+                        yield chunk
+                finally:
+                    await source.aclose()
+                return
+
+            async with breakers.guard(target.provider):
+                source = provider_stream()
+                try:
+                    async for chunk in source:
+                        yield chunk
+                finally:
+                    # Async-generator closure does not close iterators used
+                    # by `async for`; close the health-tracked source before
+                    # the guard records or releases this permit.
+                    await source.aclose()
+
         async def start():
-            agen = provider_stream()
+            agen = guarded_stream()
 
             try:
                 first = await agen.__anext__()
@@ -117,90 +129,21 @@ async def stream_response(
                 await agen.aclose()
                 raise
 
-        return await call_with_retries(
-            start,
-            provider=target.provider,
-        )
+        # call_with_fallback owns retries, and only calls this again when
+        # opening the stream failed before its first chunk.
+        return await start()
 
     async def attempt(target: Target):
-        """Check breaker permission before opening a provider stream."""
-
-        if breaker_store is not None:
-            decision = await breaker_store.allow(
-                target.provider,
-                cooldown_s=settings.breaker_cooldown_seconds,
-                max_probes=settings.breaker_max_probes,
-            )
-
-            if not decision.allowed:
-                raise ProviderError(
-                    503,
-                    "circuit_breaker_open",
-                    f"Circuit breaker is {decision.state} for provider {target.provider}",
-                    retryable=False,
-                    provider=target.provider,
-                )
-
-        try:
-            first, upstream = await open_stream(target)
-
-        except ProviderError as err:
-            if (
-                breaker_store is not None
-                and should_record_breaker_failure(err)
-            ):
-                await breaker_store.record_failure(
-                    target.provider,
-                    threshold=settings.breaker_failure_threshold,
-                )
-            raise
-
-        except Exception:
-            if breaker_store is not None:
-                await breaker_store.record_failure(
-                    target.provider,
-                    threshold=settings.breaker_failure_threshold,
-                )
-            raise
+        """Open one provider stream; the guard remains with its generator."""
+        first, upstream = await open_stream(target)
 
         async def tracked_stream():
-            """Track breaker state until the complete stream finishes."""
-
-            completed = False
-
+            """Forward chunks and explicitly close the guarded generator."""
             try:
                 async for chunk in upstream:
                     yield chunk
-
-                completed = True
-
-            except (asyncio.CancelledError, GeneratorExit):
-                raise
-
-            except ProviderError as err:
-                if (
-                    breaker_store is not None
-                    and should_record_breaker_failure(err)
-                ):
-                    await breaker_store.record_failure(
-                        target.provider,
-                        threshold=settings.breaker_failure_threshold,
-                    )
-                raise
-
-            except Exception:
-                if breaker_store is not None:
-                    await breaker_store.record_failure(
-                        target.provider,
-                        threshold=settings.breaker_failure_threshold,
-                    )
-                raise
-
             finally:
                 await upstream.aclose()
-
-                if completed and breaker_store is not None:
-                    await breaker_store.record_success(target.provider)
 
         return first, tracked_stream(), upstream
 

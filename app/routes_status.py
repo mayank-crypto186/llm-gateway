@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from app.auth import ApiKey, require_api_key
+from app.breaker import BreakerConfig, CircuitBreakers
 from app.provider_health import HealthTracker
 
 router = APIRouter()
@@ -74,14 +75,21 @@ async def providers_status(
         "breaker_store",
         None,
     )
+    breakers = (
+        CircuitBreakers(
+            store=breaker_store,
+            config=BreakerConfig.from_settings(),
+        )
+        if breaker_store is not None
+        else None
+    )
 
     for provider_details in result["data"]:
         provider = provider_details["provider"]
-
-        if breaker_store is not None:
-            breaker = await breaker_store.get(provider)
-            provider_details["breaker_state"] = breaker["state"]
-        else:
-            provider_details["breaker_state"] = "unknown"
+        provider_details["breaker_state"] = (
+            await breakers.state_name(provider)
+            if breakers is not None
+            else "unknown"
+        )
 
     return result

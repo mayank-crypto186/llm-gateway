@@ -5,6 +5,7 @@ import random
 from typing import Awaitable, Callable, Sequence, TypeVar
 
 from app.config import settings
+from app.breaker import BreakerConfig, CircuitBreakers
 from app.providers.base import ProviderError
 from app.router import Target
 
@@ -90,54 +91,6 @@ async def call_with_retries(
             attempt += 1
 
 
-async def call_with_breaker(
-    fn: Callable[[], Awaitable[T]],
-    *,
-    provider: str,
-    breaker_store,
-    **retry_kwargs,
-) -> T:
-    """Run a provider call through the Redis-backed circuit breaker."""
-
-    decision = await breaker_store.allow(
-        provider,
-        cooldown_s=settings.breaker_cooldown_seconds,
-        max_probes=settings.breaker_max_probes,
-    )
-
-    if not decision.allowed:
-        raise ProviderError(
-            503,
-            "circuit_breaker_open",
-            f"Circuit breaker is {decision.state} for provider {provider}",
-            retryable=False,
-            provider=provider,
-        )
-
-    try:
-        result = await call_with_retries(
-            fn,
-            provider=provider,
-            **retry_kwargs,
-        )
-
-    except ProviderError as err:
-        # Do not count client errors or breaker rejections as provider failures.
-        if err.code != "circuit_breaker_open" and (
-            err.retryable
-            or err.code in {"provider_auth_error", "missing_api_key"}
-            or err.upstream_status == 404
-        ):
-            await breaker_store.record_failure(
-                provider,
-                threshold=settings.breaker_failure_threshold,
-            )
-        raise
-
-    await breaker_store.record_success(provider)
-    return result
-
-
 async def call_with_fallback(
     targets: Sequence[Target],
     attempt: Callable[[Target], Awaitable[T]],
@@ -151,23 +104,33 @@ async def call_with_fallback(
     if not targets:
         raise ValueError("call_with_fallback needs at least one target")
 
+    breakers = (
+        CircuitBreakers(
+            store=breaker_store,
+            config=BreakerConfig.from_settings(),
+        )
+        if breaker_store is not None
+        else None
+    )
+
     last_error: ProviderError | None = None
 
     for index, target in enumerate(targets):
         try:
-            if breaker_store is not None:
-                value = await call_with_breaker(
-                    lambda t=target: attempt(t),
-                    provider=target.provider,
-                    breaker_store=breaker_store,
-                    **retry_kwargs,
-                )
-            else:
-                value = await call_with_retries(
-                    lambda t=target: attempt(t),
-                    provider=target.provider,
-                    **retry_kwargs,
-                )
+            async def invoke_attempt(t=target):
+                if breakers is None:
+                    return await attempt(t)
+
+                async with breakers.guard(t.provider):
+                    # `attempt` owns provider health tracking. It is invoked
+                    # only after breaker acquisition, once per real attempt.
+                    return await attempt(t)
+
+            value = await call_with_retries(
+                invoke_attempt,
+                provider=target.provider,
+                **retry_kwargs,
+            )
 
             return value, target, index
 
@@ -175,7 +138,6 @@ async def call_with_fallback(
             if not (
                 err.fallback_eligible
                 or err.code in extra_fallback_codes
-                or err.code == "circuit_breaker_open"
             ):
                 raise
 
