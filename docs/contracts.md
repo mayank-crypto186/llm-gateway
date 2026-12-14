@@ -228,3 +228,14 @@ The provider status endpoint can retrieve circuit state using `await app.state.b
 Supported states: closed, open, half_open, disabled and unknown.
 
 Redis-backed storage and provider status integration are pending coordination with Person B.
+
+### Probe Ownership and Fencing
+
+- Each half-open probe receives a unique `probe_id` from `acquire()`.
+- Normal requests and rejected permits receive `probe_id=None`.
+- `record_success()`, `record_failure()` and `release()` accept `probe_id: str | None` instead of `probe: bool`.
+- Half-open mutations must atomically validate probe ownership.
+- Stale probe operations must not modify the current breaker state.
+- Lease expiry permits replacement with a new unique probe ID.
+- Probe ownership is cleared on valid success, failure or release.
+- Both in-memory and Redis stores must satisfy the shared contract tests.
