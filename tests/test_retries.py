@@ -10,6 +10,7 @@ import respx
 
 from tests.helpers.gateway_factory import make_gateway
 from app import resilience as resilience_module
+from app.config import settings
 from app.providers.base import (
     ProviderError,
     error_from_status,
@@ -27,7 +28,9 @@ REQ = {
 
 URL = "/v1/chat/completions"
 
-
+@pytest.fixture(autouse=True)
+def disable_circuit_breaker(monkeypatch):
+    monkeypatch.setattr(settings, "breaker_enabled", False)
 # ============================================================
 # ACCEPTANCE TESTS - REAL GATEWAY + FAKE PROVIDER
 # ============================================================

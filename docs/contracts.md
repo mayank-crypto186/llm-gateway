@@ -263,3 +263,41 @@ instance unready.
 The Redis client is initialized during application startup when `REDIS_URL` is configured and closed during application shutdown.
 
 A dependency failure should make the instance unready; it should not be treated as an application liveness failure.
+
+
+
+## Circuit Breaker
+
+- One circuit breaker per provider, shared across all its models.
+- Supports three states: closed, open and half-open.
+- Opens after `BREAKER_FAILURE_THRESHOLD` consecutive provider failures (default: 5).
+- Remains open for `BREAKER_COOLDOWN_SECONDS` (default: 30 seconds).
+- Allows one half-open probe after cooldown. Success closes the circuit; failure reopens it.
+- Expired probes can be replaced after `BREAKER_PROBE_LEASE_SECONDS` (default: 90 seconds).
+- Unique probe IDs prevent stale operations from modifying the active probe.
+- Counts retryable provider errors, provider authentication failures, truncated streams, empty responses and invalid stream data.
+- Excludes client errors, upstream 404 errors, missing API keys, cancellations and circuit-open rejections.
+- Open circuits return HTTP 503 with `provider_circuit_open` and a `Retry-After` header when the error reaches the client.
+- Circuit-open errors are non-retryable but fallback-eligible.
+- The breaker wraps individual provider attempts, inside the retry loop and outside the health tracker.
+- Streaming protection covers the complete upstream stream lifecycle.
+- Retry and fallback are allowed only before the first streamed chunk is sent, subject to error eligibility.
+- Client cancellation releases an owned half-open probe without recording a provider failure.
+- State transitions are logged as `breaker_opened`, `breaker_half_open` and `breaker_closed`.
+
+### Storage Integration
+
+- `InMemoryBreakerStore` supports local development and testing.
+- `RedisBreakerStore` provides distributed state using `cb:{provider}`.
+- Redis transitions use atomic Lua scripts.
+- Both stores implement the shared BreakerStore protocol.
+- The application initializes the selected store as `app.state.breaker_store`.
+- Store failures follow a fail-open policy.
+- Both implementations are verified by shared contract tests in `tests/test_breaker_store.py`.
+
+### Provider Health Integration
+
+- `GET /v1/providers/status` includes `breaker_state` for providers present in the health snapshot.
+- Supported reporting values are closed, open, half_open, disabled and unknown.
+- Circuit-open rejections are excluded from provider-call metrics.
+- Redis readiness is checked independently through `/ready`.

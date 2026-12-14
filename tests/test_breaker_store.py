@@ -334,3 +334,68 @@ async def test_redis_fail_open_preserves_protocol_and_allows_calls():
     await store.release("groq", permit.probe_id)
     with pytest.raises(ConnectionError, match="redis down"):
         await store.snapshot("groq", CFG, 1.0)
+
+@pytest.mark.asyncio
+async def test_shared_success_resets_failure_streak(shared_store):
+    await shared_store.record_failure("groq", CFG, 100.0, None)
+    await shared_store.record_failure("groq", CFG, 101.0, None)
+
+    before = await shared_store.snapshot("groq", CFG, 102.0)
+    assert before.consecutive_failures == 2
+
+    await shared_store.record_success("groq", CFG, 102.0, None)
+
+    after = await shared_store.snapshot("groq", CFG, 103.0)
+    assert after.state is State.CLOSED
+    assert after.consecutive_failures == 0
+
+    await shared_store.record_failure("groq", CFG, 104.0, None)
+
+    final = await shared_store.snapshot("groq", CFG, 104.0)
+    assert final.state is State.CLOSED
+    assert final.consecutive_failures == 1
+
+
+@pytest.mark.asyncio
+async def test_shared_released_probe_cannot_affect_replacement(shared_store):
+    await open_breaker(shared_store, now=100.0)
+
+    old = await shared_store.acquire("groq", CFG, 132.0)
+
+    assert old.allowed
+    assert old.probe
+    assert old.probe_id is not None
+
+    await shared_store.release("groq", old.probe_id)
+
+    current = await shared_store.acquire("groq", CFG, 133.0)
+
+    assert current.allowed
+    assert current.probe
+    assert current.probe_id is not None
+    assert current.probe_id != old.probe_id
+
+    success = await shared_store.record_success(
+        "groq", CFG, 134.0, old.probe_id
+    )
+
+    failure = await shared_store.record_failure(
+        "groq", CFG, 134.0, old.probe_id
+    )
+
+    await shared_store.release("groq", old.probe_id)
+
+    assert not success.changed
+    assert not failure.changed
+
+    denied = await shared_store.acquire("groq", CFG, 134.0)
+    assert not denied.allowed
+
+    snapshot = await shared_store.snapshot("groq", CFG, 134.0)
+    assert snapshot.state is State.HALF_OPEN
+
+    change = await shared_store.record_success(
+        "groq", CFG, 135.0, current.probe_id
+    )
+
+    assert change.after is State.CLOSED

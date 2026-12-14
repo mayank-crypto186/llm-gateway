@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -11,6 +13,7 @@ from app.main import app, require_api_key
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.router import build_router
+from app.breaker import BreakerConfig, InMemoryBreakerStore, State
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -29,7 +32,6 @@ E2E_ROUTES = {
     },
 }
 
-
 # ---------- app/client setup ----------
 @asynccontextmanager
 async def make_client(authenticated: bool):
@@ -40,32 +42,52 @@ async def make_client(authenticated: bool):
     since key validation is covered by the auth tests.
     """
     app.state.providers = {
-        "groq": GroqProvider(api_key="test-groq-key", base_url=GROQ_BASE),
-        "gemini": GeminiProvider(api_key="test-gemini-key", base_url=GEMINI_BASE),
+        "groq": GroqProvider(
+            api_key="test-groq-key",
+            base_url=GROQ_BASE,
+        ),
+        "gemini": GeminiProvider(
+            api_key="test-gemini-key",
+            base_url=GEMINI_BASE,
+        ),
     }
+
     app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
+
+    app.state.breaker_store = InMemoryBreakerStore()
+
     if authenticated:
         app.dependency_overrides[require_api_key] = lambda: object()
+
     try:
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test"
         ) as client:
             yield client
+
     finally:
         app.dependency_overrides.clear()
         for provider in app.state.providers.values():
             await provider.aclose()
 
+@pytest.fixture
+def breaker_settings(monkeypatch):
+    monkeypatch.setattr(settings, "breaker_enabled", True)
+    monkeypatch.setattr(settings, "breaker_failure_threshold", 3)
+    monkeypatch.setattr(settings, "breaker_cooldown_seconds", 30.0)
+    monkeypatch.setattr(settings, "breaker_probe_lease_seconds", 90.0)
+    monkeypatch.setattr(settings, "retry_max_retries", 2)
+
 
 @pytest_asyncio.fixture
-async def client():
+async def client(breaker_settings):
     async with make_client(authenticated=True) as c:
         yield c
 
 
 @pytest_asyncio.fixture
-async def anon_client():
+async def anon_client(breaker_settings):
     async with make_client(authenticated=False) as c:
         yield c
 
@@ -628,3 +650,123 @@ async def test_all_streaming_targets_fail(client):
     assert error["provider"] == "groq"
     assert gemini.call_count == 1
     assert groq.call_count == 1
+
+# ---------- circuit breaker ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_open_circuit_skips_the_provider_then_recovers(client, monkeypatch):
+    monkeypatch.setattr(settings, "retry_max_retries", 2)
+    calls = {"gemini": 0}
+
+    def gemini_reply(request):
+        calls["gemini"] += 1
+        if calls["gemini"] <= 3:
+            return httpx.Response(503, json=_503)
+        return httpx.Response(200, json=gemini_chat_body("Back"))
+
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        side_effect=gemini_reply
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body("From Groq"))
+    )
+    body = {"model": "e2e-chain", "messages": messages()}
+
+    first = await client.post("/v1/chat/completions", json=body)
+    assert first.headers["x-gateway-provider"] == "groq"
+    assert calls["gemini"] == 3  # three attempts opened the circuit
+
+    second = await client.post("/v1/chat/completions", json=body)
+    assert second.headers["x-gateway-provider"] == "groq"
+    assert calls["gemini"] == 3  # skipped without calling Gemini
+
+    monkeypatch.setattr(settings, "breaker_cooldown_seconds", 0.001)
+    await asyncio.sleep(0.01)
+    third = await client.post("/v1/chat/completions", json=body)
+    assert third.headers["x-gateway-provider"] == "gemini"
+    assert third.headers["x-gateway-fallbacks"] == "0"
+    assert third.json()["choices"][0]["message"]["content"] == "Back"
+    assert calls["gemini"] == 4  # one probe, which closed the circuit
+    snapshot = await app.state.breaker_store.snapshot(
+        "gemini", BreakerConfig.from_settings(), time.time()
+    )
+    assert snapshot.state is State.CLOSED
+    assert snapshot.consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_open_circuit_returns_503_with_retry_after(client, monkeypatch):
+    monkeypatch.setattr(settings, "retry_max_retries", 2)
+    gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    body = {"model": "gemini-e2e", "messages": messages()}
+
+    first = await client.post("/v1/chat/completions", json=body)
+    assert first.status_code == 502
+    assert first.json()["error"]["code"] == "provider_error"
+    assert gemini.call_count == 3
+
+    second = await client.post("/v1/chat/completions", json=body)
+    assert second.status_code == 503
+    error = second.json()["error"]
+    assert error["code"] == "provider_circuit_open"
+    assert error["provider"] == "gemini"
+    assert int(second.headers["retry-after"]) >= 1
+    assert gemini.call_count == 3  # no further call to the provider
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_open_circuit_is_skipped_for_streaming_requests(client, monkeypatch):
+    monkeypatch.setattr(settings, "retry_max_retries", 2)
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    gemini_stream = respx.route(
+        method="POST", path=f"{GEMINI_PATH}:streamGenerateContent"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(gemini_event("Hel"), gemini_event("lo", "STOP")),
+            headers=SSE_HEADERS,
+        )
+    )
+    groq_body = sse_body(
+        groq_event("Hel"), groq_event("lo"), groq_event(None, "stop"), "[DONE]"
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, content=groq_body, headers=SSE_HEADERS)
+    )
+
+    # Three failed calls open the Gemini circuit (it is one breaker per provider).
+    await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "e2e-chain", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "groq"
+    assert resp.headers["x-gateway-fallbacks"] == "1"
+    assert stream_text(parse_sse(resp.text)) == "Hello"
+    assert not gemini_stream.called  # skipped without a request
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_client_errors_do_not_trip_the_circuit(client):
+    for _ in range(6):
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={"model": "gemini-e2e", "messages": [{"role": "tool", "content": "x"}]},
+        )
+        assert resp.status_code == 400
+    snapshot = await app.state.breaker_store.snapshot(
+        "gemini", BreakerConfig.from_settings(), time.time()
+    )
+    assert snapshot.state is State.CLOSED
+    assert snapshot.consecutive_failures == 0

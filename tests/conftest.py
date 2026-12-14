@@ -10,6 +10,7 @@ from app.security import generate_api_key, hash_api_key
 from app.config import settings
 from app.main import app as fastapi_app
 from app.router import Target, load_router
+from app.breaker import InMemoryBreakerStore
 
 class LegacyRouter:
     """Test shim that routes like the code did before the router existed:
@@ -103,3 +104,13 @@ def fake_provider(_fake_provider_server):
 def fast_retries(monkeypatch):
     """Retry without real waiting in every test."""
     monkeypatch.setattr(settings, "retry_base_delay", 0.0)
+    
+@pytest.fixture(autouse=True)
+def fresh_breakers(monkeypatch):
+    """Every test starts with an isolated breaker store."""
+    monkeypatch.setattr(
+        fastapi_app.state,
+        "breaker_store",
+        InMemoryBreakerStore(),
+        raising=False,
+    )
