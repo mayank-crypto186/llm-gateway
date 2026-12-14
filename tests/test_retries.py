@@ -10,6 +10,7 @@ import respx
 
 from tests.helpers.gateway_factory import make_gateway
 from app import resilience as resilience_module
+from app.config import settings
 from app.providers.base import (
     ProviderError,
     error_from_status,
@@ -27,7 +28,9 @@ REQ = {
 
 URL = "/v1/chat/completions"
 
-
+@pytest.fixture(autouse=True)
+def disable_circuit_breaker(monkeypatch):
+    monkeypatch.setattr(settings, "breaker_enabled", False)
 # ============================================================
 # ACCEPTANCE TESTS - REAL GATEWAY + FAKE PROVIDER
 # ============================================================
@@ -547,16 +550,24 @@ async def test_each_retry_is_logged(caplog):
     await run(fn)
 
     retry_lines = [
-        r.getMessage()
+        r
         for r in caplog.records
         if "provider_retry" in r.getMessage()
     ]
 
     assert len(retry_lines) == 2
-    assert "provider=groq" in retry_lines[0]
-    assert "failed_attempt=1/3" in retry_lines[0]
-    assert "failed_attempt=2/3" in retry_lines[1]
-    assert "code=provider_error" in retry_lines[0]
+    assert retry_lines[0].provider == "groq"
+    assert retry_lines[0].attempts == 1
+    assert retry_lines[0].failed_attempt == 1
+    assert retry_lines[0].max_attempts == 3
+    assert retry_lines[0].upstream_status == 503
+    assert retry_lines[0].retry_after is None
+    assert retry_lines[0].retry_delay == 0.0
+    assert retry_lines[0].wait == 1.0
+    assert retry_lines[0].code == "provider_error"
+    assert retry_lines[1].attempts == 2
+    assert retry_lines[1].retry_delay == 1.0
+    assert retry_lines[1].wait == 2.0
 
 
 @pytest.mark.asyncio
@@ -571,11 +582,16 @@ async def test_giving_up_is_logged(caplog):
     with pytest.raises(ProviderError):
         await run(fn, max_retries=1)
 
-    assert any(
-        "provider_giving_up" in r.getMessage()
-        and "retries_exhausted" in r.getMessage()
-        for r in caplog.records
+    record = next(
+        r for r in caplog.records
+        if "provider_giving_up" in r.getMessage()
     )
+    assert record.reason == "retries_exhausted"
+    assert record.attempts == 2
+    assert record.upstream_status == 503
+    assert record.retry_after is None
+    assert record.retry_delay == 1.0
+    assert record.wait is None
 
 
 # ------------------------------------------------------------

@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from app.provider_health import HealthThresholds, HealthTracker
+from app.providers.base import ProviderError
 
 
 class Clock:
@@ -177,7 +178,9 @@ async def test_track_records_success(tracker):
 
     s = tracker.provider_status("groq")
     assert s["total_calls"] == 1
+    assert s["window"]["calls"] == 1
     assert s["window"]["errors"] == 0
+    assert s["window"]["p50_latency_ms"] is not None
 
 
 async def test_track_records_failure_and_reraises(tracker):
@@ -188,6 +191,79 @@ async def test_track_records_failure_and_reraises(tracker):
     s = tracker.provider_status("groq")
     assert s["window"]["errors"] == 1
     assert s["last_error"] == "provider_error"
+
+
+async def test_track_upstream_404_is_neutral_provider_call(tracker):
+    error = ProviderError(
+        404, "provider_bad_request", "not found", False, "groq", 404
+    )
+
+    with pytest.raises(ProviderError):
+        async with tracker.track("groq"):
+            raise error
+
+    snapshot = tracker.provider_status("groq")
+    assert snapshot["total_calls"] == 1
+    assert snapshot["window"]["calls"] == 1
+    assert snapshot["window"]["errors"] == 0
+    assert snapshot["consecutive_failures"] == 0
+    assert snapshot["window"]["p50_latency_ms"] is None
+
+
+async def test_track_upstream_auth_error_counts_call_and_failure(tracker):
+    error = ProviderError(
+        502, "provider_auth_error", "invalid key", False, "groq", 401
+    )
+
+    with pytest.raises(ProviderError):
+        async with tracker.track("groq"):
+            raise error
+
+    snapshot = tracker.provider_status("groq")
+    assert snapshot["total_calls"] == 1
+    assert snapshot["window"]["calls"] == 1
+    assert snapshot["window"]["errors"] == 1
+    assert snapshot["consecutive_failures"] == 1
+    assert snapshot["last_error"] == "provider_auth_error"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProviderError(400, "provider_bad_request", "invalid request"),
+        ProviderError(500, "missing_api_key", "missing key"),
+        ProviderError(503, "provider_circuit_open", "circuit open"),
+    ],
+    ids=["client-error", "missing-api-key", "circuit-open"],
+)
+async def test_track_excludes_errors_without_upstream_dispatch(tracker, error):
+    with pytest.raises(ProviderError):
+        async with tracker.track("groq"):
+            raise error
+
+    snapshot = tracker.provider_status("groq")
+    assert snapshot["total_calls"] == 0
+    assert snapshot["window"]["calls"] == 0
+    assert snapshot["window"]["errors"] == 0
+    assert snapshot["consecutive_failures"] == 0
+
+
+async def test_track_neutral_upstream_error_preserves_failure_streak(tracker):
+    tracker.record_failure("groq", "provider_error")
+    error = ProviderError(
+        404, "provider_bad_request", "not found", False, "groq", 404
+    )
+
+    with pytest.raises(ProviderError):
+        async with tracker.track("groq"):
+            raise error
+
+    snapshot = tracker.provider_status("groq")
+    assert snapshot["total_calls"] == 2
+    assert snapshot["window"]["calls"] == 2
+    assert snapshot["window"]["errors"] == 1
+    assert snapshot["consecutive_failures"] == 1
+    assert snapshot["window"]["p50_latency_ms"] is None
 
 
 async def test_track_ignores_client_cancellation(tracker):

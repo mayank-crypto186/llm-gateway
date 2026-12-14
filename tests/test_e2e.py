@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -11,7 +13,7 @@ from app.main import app, require_api_key
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.router import build_router
-from app.breaker import BreakerConfig, CircuitBreakers
+from app.breaker import BreakerConfig, InMemoryBreakerStore, State
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -29,16 +31,6 @@ E2E_ROUTES = {
         ]
     },
 }
-
-class FakeClock:
-    def __init__(self, now: float = 1000.0):
-        self.now = now
-
-    def __call__(self) -> float:
-        return self.now
-
-    def advance(self, seconds: float) -> None:
-        self.now += seconds
 
 # ---------- app/client setup ----------
 @asynccontextmanager
@@ -62,15 +54,7 @@ async def make_client(authenticated: bool):
 
     app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
 
-    app.state.breakers = CircuitBreakers(
-        config=BreakerConfig(
-            enabled=True,
-            failure_threshold=3,
-            cooldown_seconds=30.0,
-            probe_lease_seconds=90.0,
-        ),
-        clock=FakeClock(),
-    )
+    app.state.breaker_store = InMemoryBreakerStore()
 
     if authenticated:
         app.dependency_overrides[require_api_key] = lambda: object()
@@ -86,15 +70,24 @@ async def make_client(authenticated: bool):
         app.dependency_overrides.clear()
         for provider in app.state.providers.values():
             await provider.aclose()
-        
+
+@pytest.fixture
+def breaker_settings(monkeypatch):
+    monkeypatch.setattr(settings, "breaker_enabled", True)
+    monkeypatch.setattr(settings, "breaker_failure_threshold", 3)
+    monkeypatch.setattr(settings, "breaker_cooldown_seconds", 30.0)
+    monkeypatch.setattr(settings, "breaker_probe_lease_seconds", 90.0)
+    monkeypatch.setattr(settings, "retry_max_retries", 2)
+
+
 @pytest_asyncio.fixture
-async def client():
+async def client(breaker_settings):
     async with make_client(authenticated=True) as c:
         yield c
 
 
 @pytest_asyncio.fixture
-async def anon_client():
+async def anon_client(breaker_settings):
     async with make_client(authenticated=False) as c:
         yield c
 
@@ -657,7 +650,7 @@ async def test_all_streaming_targets_fail(client):
     assert error["provider"] == "groq"
     assert gemini.call_count == 1
     assert groq.call_count == 1
-    
+
 # ---------- circuit breaker ----------
 @pytest.mark.asyncio
 @respx.mock
@@ -687,12 +680,18 @@ async def test_open_circuit_skips_the_provider_then_recovers(client, monkeypatch
     assert second.headers["x-gateway-provider"] == "groq"
     assert calls["gemini"] == 3  # skipped without calling Gemini
 
-    app.state.breakers.clock.advance(31)
+    monkeypatch.setattr(settings, "breaker_cooldown_seconds", 0.001)
+    await asyncio.sleep(0.01)
     third = await client.post("/v1/chat/completions", json=body)
     assert third.headers["x-gateway-provider"] == "gemini"
     assert third.headers["x-gateway-fallbacks"] == "0"
     assert third.json()["choices"][0]["message"]["content"] == "Back"
     assert calls["gemini"] == 4  # one probe, which closed the circuit
+    snapshot = await app.state.breaker_store.snapshot(
+        "gemini", BreakerConfig.from_settings(), time.time()
+    )
+    assert snapshot.state is State.CLOSED
+    assert snapshot.consecutive_failures == 0
 
 
 @pytest.mark.asyncio
@@ -766,6 +765,8 @@ async def test_client_errors_do_not_trip_the_circuit(client):
             json={"model": "gemini-e2e", "messages": [{"role": "tool", "content": "x"}]},
         )
         assert resp.status_code == 400
-    snapshot = await app.state.breakers.snapshot("gemini")
-    assert snapshot.state.value == "closed"
+    snapshot = await app.state.breaker_store.snapshot(
+        "gemini", BreakerConfig.from_settings(), time.time()
+    )
+    assert snapshot.state is State.CLOSED
     assert snapshot.consecutive_failures == 0

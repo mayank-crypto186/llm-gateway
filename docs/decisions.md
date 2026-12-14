@@ -16,6 +16,7 @@
 - Logs: `provider_fallback from=... to=... code=...` and `fallback_exhausted`.
 - Worst-case latency is about targets x (retries + 1) x read timeout, plus waits.
 
+
 ## Week 2 Day 4 — Per-Provider Circuit Breaker
 
 ### Design Decisions
@@ -25,25 +26,38 @@
 | Per-provider circuit breaker | Protects all models belonging to an unavailable provider. |
 | Consecutive failure threshold | Simple, predictable and easy to test. |
 | Breaker inside retry loop | Prevents additional provider calls once the circuit opens. |
-| Breaker outside health tracker | Prevents rejected requests from being counted as actual provider calls. |
-| Single half-open probe | Prevents excessive requests to a recovering provider. |
-| Probe lease | Allows recovery when a probe is abandoned. |
+| Breaker outside health tracker | Prevents rejected requests from affecting provider-call metrics. |
+| Single half-open probe | Limits requests to a recovering provider. |
+| Probe lease and unique probe ID | Allows abandoned probes to be replaced and prevents stale mutations. |
 | Fail-open policy | Prevents breaker storage failures from causing a gateway outage. |
-| In-memory store | Enables local development and testing before Redis integration. |
-| BreakerStore protocol | Supports replacing the in-memory store with Redis without changing routing logic. |
+| In-memory store | Supports local development and isolated testing. |
+| Redis-backed store | Shares circuit breaker state across gateway instances. |
+| Atomic Lua scripts | Prevent race conditions during distributed state transitions. |
+| BreakerStore protocol | Supports interchangeable storage implementations. |
+| Full-stream lifecycle tracking | Records failures occurring after streaming begins. |
+| Provider status integration | Exposes breaker state alongside provider health metrics. |
+| Isolated test fixtures | Prevents breaker state from leaking between tests. |
 
 ### Known Limitations
 
-- Circuit breaker state is currently process-local.
-- Failures after the first streamed chunk are not counted.
-- Redis-backed distributed circuit breaker storage is pending.
-- Provider status integration requires coordination with Person B.
+- In-memory breaker state remains process-local when Redis is not configured.
+- Redis-backed transitions depend on caller-provided timestamps.
+- Redis outages temporarily bypass circuit breaker protection under the fail-open policy.
+- An expired probe lease does not cancel the original upstream request.
+- Retry and fallback cannot occur after the first streamed chunk is sent.
+- Successful live provider recovery and live Groq fallback remain to be demonstrated.
 
 ### Validation Results
 
-- All 265 automated tests passed.
-- Circuit opening, fail-fast rejection, provider-level blocking, half-open probing and reopening verified manually.
-- Cross-provider fallback routing verified manually.
-- Server-side request latency reduced from 1473.49 ms to 9.06 ms during the forced-timeout experiment, approximately 99.39%.
+- Full regression suite: 318 passed, 0 failed, 3 dependency deprecation warnings.
+- Retry and end-to-end suite: 64 passed.
+- Shared contract tests cover in-memory and Redis breaker stores.
+- Automated tests verify probe concurrency, lease expiry, stale probe fencing and provider isolation.
+- Automated tests verify circuit opening, fail-fast rejection, fallback and successful recovery.
+- Streaming tests verify full-stream lifecycle handling and cancellation.
+- Circuit opening, fail-fast rejection, provider-level blocking, half-open probing and reopening were verified manually.
+- Cross-provider fallback routing was verified manually.
+- Server-side request latency decreased from 1473.49 ms to 9.06 ms during the original forced-timeout experiment, approximately 99.39%.
 - Successful live Groq fallback was blocked by a missing API key.
-- Successful recovery is covered by automated tests; live recovery has not yet been demonstrated.
+- Production code matches the fetched main branch.
+- Git diff checks passed.

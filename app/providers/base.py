@@ -1,8 +1,9 @@
-
 from abc import ABC, abstractmethod
 from typing import AsyncIterator
 
 import httpx
+from httpx._decoders import LineDecoder, TextDecoder
+from httpx._transports.default import map_httpcore_exceptions
 
 from app.config import settings
 from app.schemas import (
@@ -19,7 +20,7 @@ FALLBACK_CODES = {
     "provider_circuit_open",
 }
 
-# Failures that reflect a provider's health even though retrying them would not help.
+# Failures that reflect provider health even though retrying them may not help.
 PROVIDER_FAILURE_CODES = {
     "provider_auth_error",
     "stream_truncated",
@@ -80,6 +81,7 @@ class ProviderError(Exception):
         self.upstream_status = upstream_status
         self.retry_after = retry_after
         self.attempts = 1
+        self.retry_delay = 0.0
 
     @property
     def type(self) -> str:
@@ -105,14 +107,14 @@ class ProviderError(Exception):
 
     @property
     def counts_against_provider(self) -> bool:
-        """True if this error reflects the provider's health.
+        """Whether this error reflects the provider's health.
 
-        Used by the circuit breaker, and by the health tracker so both agree.
-        Retryable errors (429, 5xx, timeouts, unreachable) and a few output
-        failures count. Client errors (unsupported input, blocked prompts,
-        other 4xx), an upstream 404 (model-specific), a missing key and an open
-        circuit do not.
+        Retryable provider errors and the listed non-retryable provider
+        failures count. Client errors, upstream 404s, missing keys, and
+        circuit-open rejections do not.
         """
+        if self.upstream_status == 404:
+            return False
         return self.retryable or self.code in PROVIDER_FAILURE_CODES
 
     def to_dict(self) -> dict:
@@ -152,6 +154,52 @@ def parse_retry_after(resp: httpx.Response) -> float | None:
     except ValueError:
         return None
     return seconds if seconds >= 0 else None
+
+
+async def iter_response_lines(resp: httpx.Response):
+    """Yield decoded response lines and explicitly close the raw iterator.
+
+    This intentionally relies on HTTPX 0.27.2 private internals: its public
+    nested iterators do not explicitly close their child iterators on early
+    termination, so the underlying iterator must be reached and closed here.
+    Revalidate this implementation whenever HTTPX is upgraded.
+    """
+    content_decoder = resp._get_content_decoder()
+    text_decoder = TextDecoder(encoding=resp.encoding or "utf-8")
+    line_decoder = LineDecoder()
+    resp.is_stream_consumed = True
+    resp._num_bytes_downloaded = 0
+    # AsyncClient.stream and AsyncHTTPTransport each add an async-generator
+    # wrapper. Unwrap those adapters so the actual transport iterator can be
+    # closed directly instead of leaving nested generators for finalization.
+    stream = getattr(resp.stream, "_stream", resp.stream)
+    stream = getattr(stream, "_httpcore_stream", stream)
+    raw = stream.__aiter__()
+
+    try:
+        with map_httpcore_exceptions():
+            async for raw_bytes in raw:
+                resp._num_bytes_downloaded += len(raw_bytes)
+                decoded = content_decoder.decode(raw_bytes)
+                text = text_decoder.decode(decoded)
+                for line in line_decoder.decode(text):
+                    yield line
+
+        decoded = content_decoder.flush()
+        text = text_decoder.decode(decoded)
+        for line in line_decoder.decode(text):
+            yield line
+
+        text = text_decoder.flush()
+        for line in line_decoder.decode(text):
+            yield line
+
+        for line in line_decoder.flush():
+            yield line
+    finally:
+        close = getattr(raw, "aclose", None)
+        if close is not None:
+            await close()
 
 
 def error_from_status(

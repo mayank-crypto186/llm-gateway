@@ -1,3 +1,6 @@
+import asyncio
+from contextlib import asynccontextmanager
+
 import httpx
 import pytest
 import respx
@@ -7,6 +10,7 @@ from app.providers.base import (
     ProviderError,
     error_from_httpx,
     error_from_status,
+    iter_response_lines,
     make_timeout,
 )
 from app.providers.gemini import GeminiProvider
@@ -47,6 +51,38 @@ def test_status_mapping(upstream, status, code, retryable, err_type):
     assert err.type == err_type
     assert err.provider == "groq"
     assert err.upstream_status == upstream
+
+
+def test_upstream_404_does_not_count_against_provider():
+    err = error_from_status("groq", 404, "not found")
+
+    assert err.upstream_status == 404
+    assert err.retryable is False
+    assert err.counts_against_provider is False
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (ProviderError(502, "provider_error", "x", True), True),
+        (ProviderError(429, "provider_rate_limited", "x", True), True),
+        (ProviderError(504, "provider_timeout", "x", True), True),
+        (ProviderError(502, "provider_unreachable", "x", True), True),
+        (ProviderError(502, "provider_error", "x", True, "p", 404), False),
+        (ProviderError(502, "provider_auth_error", "x", False), True),
+        (ProviderError(502, "stream_truncated", "x", False), True),
+        (ProviderError(502, "empty_response", "x", False), True),
+        (ProviderError(502, "invalid_stream_data", "x", False), True),
+        (ProviderError(400, "provider_bad_request", "x", False, "p", 400), False),
+        (ProviderError(404, "provider_bad_request", "x", False, "p", 404), False),
+        (ProviderError(500, "missing_api_key", "x", False), False),
+        (ProviderError(400, "content_blocked", "x", False), False),
+        (ProviderError(400, "unsupported_content", "x", False), False),
+        (ProviderError(503, "provider_circuit_open", "x", False), False),
+    ],
+)
+def test_counts_against_provider(error, expected):
+    assert error.counts_against_provider is expected
 
 
 # ---------- network-level mapping ----------
@@ -154,6 +190,108 @@ GEMINI_STREAM_BODY = (
 ).encode()
 
 
+class TrackedBytesIterator:
+    def __init__(self, stream):
+        self.stream = stream
+        self.chunks = iter(stream.chunks)
+        self.waiting = asyncio.Event()
+        self.closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self.chunks)
+        except StopIteration:
+            if self.stream.block_after_chunks:
+                self.waiting.set()
+                await asyncio.Future()
+            raise StopAsyncIteration
+
+    async def aclose(self):
+        self.closed = True
+
+
+class TrackedByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks, *, block_after_chunks=False):
+        self.chunks = chunks
+        self.block_after_chunks = block_after_chunks
+        self.iterators = []
+        self.closed = False
+
+    def __aiter__(self):
+        iterator = TrackedBytesIterator(self)
+        self.iterators.append(iterator)
+        return iterator
+
+    async def aclose(self):
+        self.closed = True
+
+
+class FakeStreamingClient:
+    def __init__(self, byte_stream):
+        self.byte_stream = byte_stream
+
+    @asynccontextmanager
+    async def stream(self, *_args, **_kwargs):
+        response = httpx.Response(
+            200,
+            stream=self.byte_stream,
+            headers=SSE_HEADERS,
+            request=httpx.Request("POST", "https://provider.test/stream"),
+        )
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+    async def aclose(self):
+        await self.byte_stream.aclose()
+
+
+def provider_stream_route(provider_name, body, *, block_after_chunks=False):
+    byte_stream = TrackedByteStream(
+        [body], block_after_chunks=block_after_chunks
+    )
+    if provider_name == "groq":
+        return (
+            GroqProvider(
+                api_key="k",
+                base_url=GROQ_BASE,
+                client=FakeStreamingClient(byte_stream),
+            ),
+            "llama-test",
+            byte_stream,
+        )
+    return (
+        GeminiProvider(
+            api_key="k",
+            base_url=GEMINI_BASE,
+            client=FakeStreamingClient(byte_stream),
+        ),
+        "gemini-test",
+        byte_stream,
+    )
+
+
+@pytest.mark.asyncio
+async def test_iter_response_lines_decodes_split_utf8_crlf_and_final_line():
+    byte_stream = TrackedByteStream([b"caf\xc3", b"\xa9\r", b"\nlast"])
+    response = httpx.Response(
+        200,
+        stream=byte_stream,
+        headers=SSE_HEADERS,
+        request=httpx.Request("POST", "https://provider.test/stream"),
+    )
+
+    lines = [line async for line in iter_response_lines(response)]
+
+    assert lines == ["caf\u00e9", "last"]
+    assert byte_stream.iterators[0].closed
+    await response.aclose()
+
+
 def stream_req(model: str) -> ChatCompletionRequest:
     return ChatCompletionRequest(
         model=model,
@@ -174,6 +312,76 @@ async def test_groq_stream_uses_stream_read_timeout(monkeypatch):
     _ = [c async for c in provider.stream(stream_req("llama-test"))]
     timeout = route.calls.last.request.extensions["timeout"]
     assert timeout["read"] == 7.0  # the streaming value, not the 11.0 default
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_groq_stream_closes_iterator_after_done():
+    provider, model, byte_stream = provider_stream_route(
+        "groq", GROQ_STREAM_BODY
+    )
+
+    chunks = [chunk async for chunk in provider.stream(stream_req(model))]
+
+    assert chunks
+    assert byte_stream.iterators[0].closed
+    assert byte_stream.closed
+    await provider.aclose()
+
+
+@pytest.mark.parametrize("provider_name", ["groq", "gemini"])
+@pytest.mark.asyncio
+async def test_provider_stream_closes_iterator_on_early_error(
+    provider_name,
+):
+    provider, model, byte_stream = provider_stream_route(
+        provider_name, b"data: not-json\n\n"
+    )
+
+    with pytest.raises(ProviderError) as exc:
+        await provider.stream(stream_req(model)).__anext__()
+
+    assert exc.value.code == "invalid_stream_data"
+    assert byte_stream.iterators[0].closed
+    assert byte_stream.closed
+    await provider.aclose()
+
+
+@pytest.mark.parametrize("provider_name", ["groq", "gemini"])
+@pytest.mark.asyncio
+async def test_provider_stream_closes_iterator_on_cancellation(
+    provider_name,
+):
+    first_line = (
+        'data: {"id":"c1","object":"chat.completion.chunk",'
+        '"created":1,"model":"m","choices":[{"index":0,'
+        '"delta":{"content":"hi"},"finish_reason":"stop"}]}'
+        if provider_name == "groq"
+        else 'data: {"candidates":[{"content":{"parts":[]},'
+             '"finishReason":"STOP"}]}'
+    )
+    provider, model, byte_stream = provider_stream_route(
+        provider_name,
+        (first_line + "\n\n").encode(),
+        block_after_chunks=True,
+    )
+    stream = provider.stream(stream_req(model))
+
+    # Gemini yields its role and finish chunks from the first SSE event.
+    await stream.__anext__()
+    if provider_name == "gemini":
+        await stream.__anext__()
+
+    pending = asyncio.create_task(stream.__anext__())
+    await asyncio.wait_for(
+        byte_stream.iterators[0].waiting.wait(), timeout=1.0
+    )
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    assert byte_stream.iterators[0].closed
+    assert byte_stream.closed
     await provider.aclose()
 
 
