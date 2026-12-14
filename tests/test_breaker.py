@@ -3,10 +3,13 @@ import asyncio
 import time
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from app.breaker import BreakerConfig, InMemoryBreakerStore, State
+from app.breaker import BreakerConfig, CircuitBreakers, InMemoryBreakerStore, State
 from app.breaker_store import FailOpenBreakerStore
 from app.config import settings
+from app.main import provider_error_handler
 from app.providers.base import ProviderError
 from app.resilience import call_with_fallback
 from app.router import Target
@@ -94,6 +97,59 @@ async def test_each_retry_acquires_and_records_before_next_attempt(monkeypatch):
     ]
     snapshot = await inner.snapshot("groq", cfg, time.time())
     assert snapshot.consecutive_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_repeated_provider_failures_open_in_memory_breaker(monkeypatch):
+    cfg = configure_breaker(monkeypatch, threshold=2)
+    store = InMemoryBreakerStore()
+    attempts = 0
+
+    async def attempt(_target):
+        nonlocal attempts
+        attempts += 1
+        raise ProviderError(503, "provider_error", "temporary", True)
+
+    for _ in range(2):
+        with pytest.raises(ProviderError) as exc:
+            await call_with_fallback(
+                [GROQ],
+                attempt,
+                breaker_store=store,
+                max_retries=0,
+            )
+        assert exc.value.code == "provider_error"
+
+    with pytest.raises(ProviderError) as exc:
+        await call_with_fallback([GROQ], attempt, breaker_store=store)
+
+    assert exc.value.code == "provider_circuit_open"
+    assert attempts == 2
+    assert (await store.snapshot("groq", cfg, time.time())).state is State.OPEN
+
+
+def test_open_circuit_http_error_has_rounded_retry_after_header():
+    cfg = BreakerConfig(
+        failure_threshold=1,
+        cooldown_seconds=2.75,
+        probe_lease_seconds=10.0,
+    )
+    store = InMemoryBreakerStore()
+    asyncio.run(store.record_failure("groq", cfg, 100.0, None))
+    breakers = CircuitBreakers(store, cfg, clock=lambda: 101.25)
+    test_app = FastAPI()
+    test_app.add_exception_handler(ProviderError, provider_error_handler)
+
+    @test_app.get("/open")
+    async def open_circuit():
+        async with breakers.guard("groq"):
+            return {"unexpected": True}
+
+    response = TestClient(test_app).get("/open")
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    assert response.json()["error"]["code"] == "provider_circuit_open"
 
 
 @pytest.mark.asyncio

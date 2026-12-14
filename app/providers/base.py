@@ -81,6 +81,7 @@ class ProviderError(Exception):
         self.upstream_status = upstream_status
         self.retry_after = retry_after
         self.attempts = 1
+        self.retry_delay = 0.0
 
     @property
     def type(self) -> str:

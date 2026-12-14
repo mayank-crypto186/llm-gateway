@@ -75,7 +75,10 @@ unavailable and returns not-ready.
   configured threshold.
 - `open`: requests are rejected until the cooldown elapses.
 - `half_open`: after cooldown, one leased probe is allowed at a time. If its
-  lease expires, another probe can acquire a new ID.
+  lease expires, another probe can acquire a new ID. Lease expiry does not
+  cancel or renew the original in-flight attempt. The replacement probe may
+  start while that attempt continues; the original attempt's later result and
+  release are ignored because its `probe_id` no longer owns the lease.
 - `unknown`: breaker state could not be obtained, or no breaker store is
   configured for the status endpoint.
 - `disabled`: breaker configuration is disabled and a store is configured.

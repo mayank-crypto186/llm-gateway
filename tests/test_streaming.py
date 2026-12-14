@@ -352,11 +352,13 @@ async def test_empty_stream_falls_back_to_next_provider():
 
 
 # ---------- Circuit breaker streaming lifecycle ----------
-def configure_stream_breaker(monkeypatch, *, threshold=5, cooldown=30.0):
+def configure_stream_breaker(
+    monkeypatch, *, threshold=5, cooldown=30.0, probe_lease=10.0
+):
     monkeypatch.setattr(settings, "breaker_enabled", True)
     monkeypatch.setattr(settings, "breaker_failure_threshold", threshold)
     monkeypatch.setattr(settings, "breaker_cooldown_seconds", cooldown)
-    monkeypatch.setattr(settings, "breaker_probe_lease_seconds", 10.0)
+    monkeypatch.setattr(settings, "breaker_probe_lease_seconds", probe_lease)
     return BreakerConfig.from_settings()
 
 
@@ -436,6 +438,61 @@ async def test_stream_acquires_before_first_chunk_and_records_success_on_complet
 
 
 @pytest.mark.asyncio
+async def test_expired_stream_probe_cannot_change_replacement_probe(monkeypatch):
+    cfg = configure_stream_breaker(
+        monkeypatch,
+        threshold=1,
+        cooldown=0.01,
+        probe_lease=0.05,
+    )
+    store = InMemoryBreakerStore()
+    await open_stream_breaker(
+        store, cfg, "groq", opened_at=time.time() - 5
+    )
+    resume = asyncio.Event()
+    finished = False
+
+    class SlowProvider:
+        async def stream(self, _req):
+            nonlocal finished
+            try:
+                yield mk("first")
+                await resume.wait()
+                yield mk("last")
+            finally:
+                finished = True
+
+    response = await stream_response(
+        {"groq": SlowProvider()},
+        [Target("groq", "test-model")],
+        req_for("test-model"),
+        HealthTracker(),
+        breaker_store=store,
+    )
+    body = response.body_iterator
+    assert "first" in await body.__anext__()
+    original_probe_id = store._states["groq"].probe_id
+    assert original_probe_id is not None
+
+    await asyncio.sleep(cfg.probe_lease_seconds + 0.03)
+    replacement = await store.acquire("groq", cfg, time.time())
+    assert replacement.allowed and replacement.probe
+    assert replacement.probe_id is not None
+    assert replacement.probe_id != original_probe_id
+    assert not finished
+
+    resume.set()
+    remaining_events = [event async for event in body]
+
+    assert any('"content":"last"' in event for event in remaining_events)
+    assert remaining_events[-1] == "data: [DONE]\n\n"
+    assert finished
+    state = store._states["groq"]
+    assert state.state is State.HALF_OPEN
+    assert state.probe_id == replacement.probe_id
+
+
+@pytest.mark.asyncio
 async def test_each_pre_first_chunk_retry_acquires_a_fresh_permit(monkeypatch):
     configure_stream_breaker(monkeypatch)
     monkeypatch.setattr(settings, "retry_max_retries", 1)
@@ -472,6 +529,45 @@ async def test_each_pre_first_chunk_retry_acquires_a_fresh_permit(monkeypatch):
     ]
     await response.body_iterator.__anext__()
     await response.body_iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_repeated_stream_failures_open_in_memory_breaker(monkeypatch):
+    cfg = configure_stream_breaker(monkeypatch, threshold=2)
+    monkeypatch.setattr(settings, "retry_max_retries", 0)
+    store = InMemoryBreakerStore()
+    calls = 0
+
+    class FailingProvider:
+        async def stream(self, _req):
+            nonlocal calls
+            calls += 1
+            raise ProviderError(503, "provider_error", "temporary", True)
+            yield mk("unreachable")
+
+    for _ in range(2):
+        with pytest.raises(ProviderError) as exc:
+            await stream_response(
+                {"groq": FailingProvider()},
+                [Target("groq", "test-model")],
+                req_for("test-model"),
+                HealthTracker(),
+                breaker_store=store,
+            )
+        assert exc.value.code == "provider_error"
+
+    with pytest.raises(ProviderError) as exc:
+        await stream_response(
+            {"groq": FailingProvider()},
+            [Target("groq", "test-model")],
+            req_for("test-model"),
+            HealthTracker(),
+            breaker_store=store,
+        )
+
+    assert exc.value.code == "provider_circuit_open"
+    assert calls == 2
+    assert (await store.snapshot("groq", cfg, time.time())).state is State.OPEN
 
 
 @pytest.mark.asyncio

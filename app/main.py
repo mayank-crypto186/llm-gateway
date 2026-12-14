@@ -1,4 +1,5 @@
 
+import math
 from contextlib import asynccontextmanager
 
 from redis.asyncio import Redis
@@ -22,6 +23,7 @@ from app.router import load_router
 from app.routes_models import router as models_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
+from app.breaker import InMemoryBreakerStore
 from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
 
 
@@ -44,6 +46,9 @@ async def lifespan(app: FastAPI):
                 app.state.breaker_store = FailOpenBreakerStore(
                     RedisBreakerStore(redis)
                 )
+        elif settings.breaker_enabled:
+            # Keep one process-local breaker store shared by both request paths.
+            app.state.breaker_store = InMemoryBreakerStore()
 
         app.state.providers = {
             "groq": GroqProvider(),
@@ -80,9 +85,14 @@ app.include_router(status_router)
 
 @app.exception_handler(ProviderError)
 async def provider_error_handler(request: Request, exc: ProviderError):
+    headers = {}
+    if exc.code == "provider_circuit_open" and exc.retry_after is not None:
+        headers["Retry-After"] = str(max(1, math.ceil(exc.retry_after)))
+
     return JSONResponse(
         status_code=exc.status_code,
         content=exc.to_dict(),
+        headers=headers,
     )
 
 

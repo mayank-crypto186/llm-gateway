@@ -20,4 +20,4 @@ def create_redis(url: str | None = None) -> aioredis.Redis:
 
 # Key naming: one prefix per feature, agreed between Person A and Person B.
 def breaker_key(provider: str) -> str:
-    return f"gw:breaker:{provider}"
+    return f"cb:{provider}"

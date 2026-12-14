@@ -10,13 +10,10 @@ from app.breaker import (
     Permit,
     State,
 )
+from app.redis_client import breaker_key
 
 log = logging.getLogger("gateway.breaker")
 KEY_TTL_SECONDS = 3600
-
-
-def _key(provider: str) -> str:
-    return f"cb:{provider}"
 
 
 # ARGV: now, cooldown, probe lease, TTL, candidate probe ID
@@ -40,14 +37,14 @@ if state == 'open' then
   retry_after = cooldown - (now - opened_at)
   if retry_after > 0 then
     redis.call('EXPIRE', key, ttl)
-    return {0, 0, state, before, state, retry_after, failures, ''}
+    return {0, 0, state, before, state, string.format('%.17g', retry_after), failures, ''}
   end
   state = 'half_open'
 elseif state == 'half_open' and probe_started_at ~= nil then
   retry_after = lease - (now - probe_started_at)
   if retry_after > 0 then
     redis.call('EXPIRE', key, ttl)
-    return {0, 0, state, before, state, math.min(retry_after, cooldown), failures, ''}
+    return {0, 0, state, before, state, string.format('%.17g', math.min(retry_after, cooldown)), failures, ''}
   end
 end
 
@@ -164,6 +161,9 @@ if state == 'open' then
   local opened_at = tonumber(redis.call('HGET', key, 'opened_at')) or now
   retry_in = math.max(0, cooldown - (now - opened_at))
 end
+if retry_in ~= false then
+  retry_in = string.format('%.17g', retry_in)
+end
 return {state, failures, retry_in}
 """
 
@@ -186,7 +186,7 @@ class RedisBreakerStore:
     async def acquire(self, provider: str, cfg: BreakerConfig, now: float) -> Permit:
         candidate_id = uuid4().hex
         result = await self._acquire(
-            keys=[_key(provider)],
+            keys=[breaker_key(provider)],
             args=[
                 now,
                 cfg.cooldown_seconds,
@@ -213,7 +213,7 @@ class RedisBreakerStore:
         probe_id: str | None,
     ) -> Change:
         result = await self._success(
-            keys=[_key(provider)],
+            keys=[breaker_key(provider)],
             args=[now, probe_id or "", KEY_TTL_SECONDS],
         )
         return self._change(*result)
@@ -226,14 +226,14 @@ class RedisBreakerStore:
         probe_id: str | None,
     ) -> Change:
         result = await self._failure(
-            keys=[_key(provider)],
+            keys=[breaker_key(provider)],
             args=[now, cfg.failure_threshold, probe_id or "", KEY_TTL_SECONDS],
         )
         return self._change(*result)
 
     async def release(self, provider: str, probe_id: str | None) -> None:
         await self._release(
-            keys=[_key(provider)],
+            keys=[breaker_key(provider)],
             args=[probe_id or "", KEY_TTL_SECONDS],
         )
 
@@ -244,7 +244,7 @@ class RedisBreakerStore:
         now: float,
     ) -> BreakerSnapshot:
         state, failures, retry_in = await self._snapshot(
-            keys=[_key(provider)],
+            keys=[breaker_key(provider)],
             args=[now, cfg.cooldown_seconds],
         )
         return BreakerSnapshot(

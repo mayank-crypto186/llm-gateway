@@ -14,6 +14,26 @@ logger = logging.getLogger("gateway.resilience")
 T = TypeVar("T")
 
 
+def _retry_log_fields(
+    provider: str,
+    err: ProviderError,
+    *,
+    wait: float | None = None,
+    **context,
+) -> dict:
+    """Build consistent structured fields for retry and fallback records."""
+    return {
+        "provider": provider,
+        "attempts": err.attempts,
+        "upstream_status": err.upstream_status,
+        "retry_after": err.retry_after,
+        "retry_delay": err.retry_delay,
+        "wait": wait,
+        "code": err.code,
+        **context,
+    }
+
+
 def compute_delay(
     retry_index: int,
     base_delay: float,
@@ -47,6 +67,7 @@ async def call_with_retries(
     )
 
     attempt = 0
+    retry_delay = 0.0
 
     while True:
         try:
@@ -54,12 +75,14 @@ async def call_with_retries(
 
         except ProviderError as err:
             err.attempts = attempt + 1
+            err.retry_delay = retry_delay
 
             if not err.retryable:
                 if attempt > 0:
                     logger.warning(
                         "provider_giving_up provider=%s attempts=%d code=%s reason=not_retryable",
                         provider, attempt + 1, err.code,
+                        extra=_retry_log_fields(provider, err, reason="not_retryable"),
                     )
                 raise
 
@@ -68,6 +91,7 @@ async def call_with_retries(
                     logger.warning(
                         "provider_giving_up provider=%s attempts=%d code=%s reason=retries_exhausted",
                         provider, attempt + 1, err.code,
+                        extra=_retry_log_fields(provider, err, reason="retries_exhausted"),
                     )
                 raise
 
@@ -78,6 +102,7 @@ async def call_with_retries(
                     logger.warning(
                         "provider_giving_up provider=%s attempts=%d code=%s reason=retry_after_too_long",
                         provider, attempt + 1, err.code,
+                        extra=_retry_log_fields(provider, err, reason="retry_after_too_long"),
                     )
                     raise
                 wait = max(wait, err.retry_after)
@@ -85,9 +110,17 @@ async def call_with_retries(
             logger.warning(
                 "provider_retry provider=%s failed_attempt=%d/%d code=%s wait=%.2fs",
                 provider, attempt + 1, max_retries + 1, err.code, wait,
+                extra=_retry_log_fields(
+                    provider,
+                    err,
+                    wait=wait,
+                    failed_attempt=attempt + 1,
+                    max_attempts=max_retries + 1,
+                ),
             )
 
             await sleep(wait)
+            retry_delay += wait
             attempt += 1
 
 
@@ -152,6 +185,13 @@ async def call_with_fallback(
                     nxt.provider,
                     nxt.model,
                     err.code,
+                    extra=_retry_log_fields(
+                        target.provider,
+                        err,
+                        target_model=target.model,
+                        fallback_provider=nxt.provider,
+                        fallback_model=nxt.model,
+                    ),
                 )
             else:
                 logger.warning(
@@ -159,6 +199,12 @@ async def call_with_fallback(
                     len(targets),
                     target.provider,
                     err.code,
+                    extra=_retry_log_fields(
+                        target.provider,
+                        err,
+                        target_model=target.model,
+                        targets=len(targets),
+                    ),
                 )
 
     assert last_error is not None

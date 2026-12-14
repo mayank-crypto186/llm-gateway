@@ -7,6 +7,7 @@ import pytest
 
 from app.breaker import BreakerConfig, InMemoryBreakerStore, State
 from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
+from app.redis_client import breaker_key
 
 CFG = BreakerConfig(
     failure_threshold=3,
@@ -249,6 +250,7 @@ async def test_shared_concurrent_acquire_allows_exactly_one_half_open_probe(shar
 
 @pytest.mark.asyncio
 async def test_redis_closed_state_uses_cb_schema(store):
+    assert breaker_key("groq") == "cb:groq"
     permit = await store.acquire("groq", CFG, 100.0)
 
     assert permit.allowed and not permit.probe
@@ -278,6 +280,30 @@ async def test_redis_mutations_refresh_one_hour_ttl(store):
     assert 0 < await store._r.ttl(KEY) <= 3600
     await store.acquire("groq", CFG, 101.0)
     assert 0 < await store._r.ttl(KEY) <= 3600
+
+
+@pytest.mark.asyncio
+async def test_redis_fractional_cooldown_lease_and_snapshot_values(server):
+    client = new_client(server)
+    store = RedisBreakerStore(client)
+    cfg = BreakerConfig(
+        failure_threshold=1,
+        cooldown_seconds=2.75,
+        probe_lease_seconds=1.75,
+    )
+    await store.record_failure("fractional", cfg, 100.0, None)
+
+    snapshot = await store.snapshot("fractional", cfg, 101.25)
+    cooldown_permit = await store.acquire("fractional", cfg, 101.25)
+    probe = await store.acquire("fractional", cfg, 102.75)
+    lease_permit = await store.acquire("fractional", cfg, 103.0)
+
+    assert snapshot.retry_in == pytest.approx(1.5)
+    assert not cooldown_permit.allowed
+    assert cooldown_permit.retry_after == pytest.approx(1.5)
+    assert probe.allowed and probe.probe
+    assert not lease_permit.allowed
+    assert lease_permit.retry_after == pytest.approx(1.5)
 
 
 @pytest.mark.asyncio

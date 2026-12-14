@@ -9,6 +9,7 @@ import respx
 from fastapi import FastAPI
 from app import main
 from app.main import app, require_api_key
+from app.breaker import InMemoryBreakerStore
 from app.provider_health import HealthTracker
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
@@ -375,8 +376,10 @@ async def test_lifespan_skips_redis_when_not_configured(monkeypatch):
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
     monkeypatch.setattr(main, "load_router", lambda providers: object())
     monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "breaker_enabled", True)
 
     test_app = FastAPI()
 
     async with main.lifespan(test_app):
         assert not hasattr(test_app.state, "redis")
+        assert isinstance(test_app.state.breaker_store, InMemoryBreakerStore)
