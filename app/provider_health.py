@@ -130,6 +130,14 @@ class HealthTracker:
         stats.last_failure_at = now
         stats.last_error = error
 
+    def record_neutral_call(self, provider: str):
+        """Record a provider response that is neither success nor failure."""
+        stats = self._get(provider)
+        now = self._clock()
+
+        stats.window.append((now, None, None))
+        stats.total_calls += 1
+
     # ---------- Automatic tracking ----------
 
     @asynccontextmanager
@@ -145,19 +153,13 @@ class HealthTracker:
             raise
 
         except ProviderError as exc:
-            # Locally generated 4xx errors are client/request errors.
-            # Upstream 4xx errors still count as provider failures.
-            if (
-                400 <= exc.status_code < 500
-                and exc.upstream_status is None
-            ):
-                raise
-
-            self.record_failure(
-                provider,
-                exc.code,
-                (time.perf_counter() - start) * 1000,
-            )
+            latency_ms = (time.perf_counter() - start) * 1000
+            if exc.counts_against_provider:
+                self.record_failure(provider, exc.code, latency_ms)
+            elif exc.upstream_status is not None:
+                # An upstream response proves that the provider was called,
+                # even when this outcome is excluded from failure counts.
+                self.record_neutral_call(provider)
             raise
 
         except Exception as exc:
@@ -204,7 +206,7 @@ class HealthTracker:
         errors = sum(
             1
             for _, success, _ in recent
-            if not success
+            if success is False
         )
 
         error_rate = errors / calls if calls else 0.0
@@ -212,7 +214,7 @@ class HealthTracker:
         latencies = sorted(
             latency
             for _, success, latency in recent
-            if success and latency is not None
+            if success is True and latency is not None
         )
 
         p50 = _percentile(latencies, 50)

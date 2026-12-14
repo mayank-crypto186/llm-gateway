@@ -5,6 +5,7 @@ from typing import AsyncIterator
 
 from fastapi.responses import StreamingResponse
 
+from app.breaker import BreakerConfig, CircuitBreakers
 from app.providers.base import Provider, ProviderError
 from app.resilience import call_with_fallback
 from app.router import Target
@@ -21,12 +22,9 @@ def sse(data: str) -> str:
 async def sse_stream(
     first: ChatCompletionChunk,
     rest: AsyncIterator[ChatCompletionChunk],
+    upstream=None,
 ):
-    """Turn provider chunks into SSE text.
-
-    Always close the upstream stream on completion,
-    provider failure, or client disconnection.
-    """
+    """Send chunks and close the upstream stream."""
     completed = False
 
     try:
@@ -38,17 +36,17 @@ async def sse_stream(
         yield sse("[DONE]")
         completed = True
 
-    except ProviderError as e:
-        # Headers have already been sent.
-        # Report the failure without retrying or falling back.
-        # Do not send [DONE] for an incomplete stream.
-        yield sse(json.dumps(e.to_dict()))
+    except ProviderError as err:
+        yield sse(json.dumps(err.to_dict()))
 
     finally:
-        await rest.aclose()
-        logger.info(
-            "SSE stream closed (completed=%s)", completed
-        )
+        try:
+            await rest.aclose()
+        finally:
+            if upstream is not None:
+                await upstream.aclose()
+
+        logger.info("SSE stream closed (completed=%s)", completed)
 
 
 async def stream_response(
@@ -56,54 +54,102 @@ async def stream_response(
     targets: list[Target],
     req: ChatCompletionRequest,
     health,
+    breaker_store=None,
 ) -> StreamingResponse:
-
-    async def tracked_stream(target: Target):
-        """Track the provider for the entire streaming lifecycle."""
-        provider = providers[target.provider]
-
-        async with health.track(target.provider):
-            agen = provider.stream(
-                req.model_copy(update={"model": target.model})
-            )
-
-            received_chunk = False
-
-            try:
-                async for chunk in agen:
-                    received_chunk = True
-                    yield chunk
-
-                if not received_chunk:
-                    raise ProviderError(
-                        502,
-                        "empty_response",
-                        "Provider returned no data",
-                        False,
-                        provider.name,
-                    )
-            finally:
-                await agen.aclose()
+    breakers = (
+        CircuitBreakers(
+            store=breaker_store,
+            config=BreakerConfig.from_settings(),
+        )
+        if breaker_store is not None
+        else None
+    )
 
     async def open_stream(target: Target):
-        """Start a stream and read its first chunk.
+        """Open a provider stream and obtain its first chunk."""
 
-        Retries and fallback are allowed only before the first chunk.
-        Once a first chunk is obtained, mid-stream failures are not retried.
-        """
-        agen = tracked_stream(target)
+        provider = providers[target.provider]
 
-        try:
-            first = await agen.__anext__()
-        except BaseException:
-            await agen.aclose()
-            raise
+        async def provider_stream():
+            """Track provider health for the entire stream lifecycle."""
 
-        return first, agen
+            received = False
 
-    (first, agen), target, fallbacks = await call_with_fallback(
+            async with health.track(target.provider):
+                agen = provider.stream(
+                    req.model_copy(update={"model": target.model})
+                )
+
+                try:
+                    async for chunk in agen:
+                        received = True
+                        yield chunk
+
+                    if not received:
+                        raise ProviderError(
+                            502,
+                            "empty_response",
+                            "Provider returned an empty stream",
+                            retryable=False,
+                            provider=target.provider,
+                        )
+
+                finally:
+                    await agen.aclose()
+
+        async def guarded_stream():
+            """Hold the breaker permit for the full provider stream."""
+            if breakers is None:
+                source = provider_stream()
+                try:
+                    async for chunk in source:
+                        yield chunk
+                finally:
+                    await source.aclose()
+                return
+
+            async with breakers.guard(target.provider):
+                source = provider_stream()
+                try:
+                    async for chunk in source:
+                        yield chunk
+                finally:
+                    # Async-generator closure does not close iterators used
+                    # by `async for`; close the health-tracked source before
+                    # the guard records or releases this permit.
+                    await source.aclose()
+
+        async def start():
+            agen = guarded_stream()
+
+            try:
+                first = await agen.__anext__()
+                return first, agen
+            except BaseException:
+                await agen.aclose()
+                raise
+
+        # call_with_fallback owns retries, and only calls this again when
+        # opening the stream failed before its first chunk.
+        return await start()
+
+    async def attempt(target: Target):
+        """Open one provider stream; the guard remains with its generator."""
+        first, upstream = await open_stream(target)
+
+        async def tracked_stream():
+            """Forward chunks and explicitly close the guarded generator."""
+            try:
+                async for chunk in upstream:
+                    yield chunk
+            finally:
+                await upstream.aclose()
+
+        return first, tracked_stream(), upstream
+
+    (first, rest, upstream), target, fallbacks = await call_with_fallback(
         targets,
-        open_stream,
+        attempt,
         extra_fallback_codes=frozenset({
             "stream_truncated",
             "empty_response",
@@ -111,7 +157,7 @@ async def stream_response(
     )
 
     return StreamingResponse(
-        sse_stream(first, agen),
+        sse_stream(first, rest, upstream),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

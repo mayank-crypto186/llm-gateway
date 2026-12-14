@@ -11,6 +11,7 @@ from app.providers.base import (
     error_from_httpx,
     error_from_status,
     extract_error_message,
+    iter_response_lines,
     make_timeout,
     parse_retry_after,
 )
@@ -266,43 +267,47 @@ class GeminiProvider(Provider):
                     await resp.aread()  # body is needed to build the error
                     raise self._to_error(resp)
 
-                async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = json.loads(line[5:].strip())
+                lines = iter_response_lines(resp)
+                try:
+                    async for line in lines:
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = json.loads(line[5:].strip())
 
-                    candidates = data.get("candidates") or []
-                    if not candidates:
-                        block = (data.get("promptFeedback") or {}).get("blockReason")
-                        if block:
-                            raise ProviderError(
-                                400,
-                                "content_blocked",
-                                f"Prompt blocked by provider: {block}",
-                                False,
-                                self.name,
-                            )
-                        continue  # e.g. a metadata-only event
+                        candidates = data.get("candidates") or []
+                        if not candidates:
+                            block = (data.get("promptFeedback") or {}).get("blockReason")
+                            if block:
+                                raise ProviderError(
+                                    400,
+                                    "content_blocked",
+                                    f"Prompt blocked by provider: {block}",
+                                    False,
+                                    self.name,
+                                )
+                            continue  # e.g. a metadata-only event
 
-                    # The role chunk is sent only once we know there is real
-                    # output, so a blocked prompt still fails with a clean 400.
-                    if not started:
-                        started = True
-                        yield make(DeltaMessage(role="assistant", content=""))
+                        # The role chunk is sent only once we know there is real
+                        # output, so a blocked prompt still fails with a clean 400.
+                        if not started:
+                            started = True
+                            yield make(DeltaMessage(role="assistant", content=""))
 
-                    cand = candidates[0]
-                    parts = (cand.get("content") or {}).get("parts") or []
-                    text = "".join(
-                        p.get("text", "") for p in parts if not p.get("thought")
-                    )
-                    if text:
-                        yield make(DeltaMessage(content=text))
+                        cand = candidates[0]
+                        parts = (cand.get("content") or {}).get("parts") or []
+                        text = "".join(
+                            p.get("text", "") for p in parts if not p.get("thought")
+                        )
+                        if text:
+                            yield make(DeltaMessage(content=text))
 
-                    reason = cand.get("finishReason")
-                    if reason:
-                        finished = True
-                        yield make(DeltaMessage(), FINISH_REASON_MAP.get(reason, "stop"))
+                        reason = cand.get("finishReason")
+                        if reason:
+                            finished = True
+                            yield make(DeltaMessage(), FINISH_REASON_MAP.get(reason, "stop"))
+                finally:
+                    await lines.aclose()
 
                 if not finished:
                     raise ProviderError(

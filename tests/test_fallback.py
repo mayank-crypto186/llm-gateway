@@ -15,8 +15,22 @@ async def no_sleep(seconds: float) -> None:
     return None
 
 
-def err(code="provider_error", status=502, retryable=True, upstream=503):
-    return ProviderError(status, code, "boom", retryable, "p", upstream)
+def err(
+    code="provider_error",
+    status=502,
+    retryable=True,
+    upstream=503,
+    retry_after=None,
+):
+    return ProviderError(
+        status,
+        code,
+        "boom",
+        retryable,
+        "p",
+        upstream,
+        retry_after,
+    )
 
 
 def make_attempt(outcomes: dict):
@@ -123,10 +137,44 @@ async def test_empty_target_list_is_rejected():
 @pytest.mark.asyncio
 async def test_fallback_is_logged(caplog):
     caplog.set_level(logging.WARNING, logger="gateway.resilience")
-    attempt = make_attempt({A: err(), B: "ok"})
-    await run([A, B], attempt)
-    messages = [r.getMessage() for r in caplog.records]
-    assert any("provider_fallback from=gemini/a to=gemini/b" in m for m in messages)
+    attempt = make_attempt({A: err(retry_after=1.25), B: "ok"})
+    await run([A, B], attempt, max_retries=1)
+    record = next(
+        r for r in caplog.records
+        if "provider_fallback" in r.getMessage()
+    )
+
+    assert record.provider == "gemini"
+    assert record.target_model == "a"
+    assert record.fallback_provider == "gemini"
+    assert record.fallback_model == "b"
+    assert record.attempts == 2
+    assert record.upstream_status == 503
+    assert record.retry_after == 1.25
+    assert record.retry_delay == 1.25
+    assert record.wait is None
+
+
+@pytest.mark.asyncio
+async def test_fallback_exhausted_log_has_structured_retry_fields(caplog):
+    caplog.set_level(logging.WARNING, logger="gateway.resilience")
+    failure = err(retry_after=1.25)
+    attempt = make_attempt({A: failure, B: failure})
+
+    with pytest.raises(ProviderError):
+        await run([A, B], attempt, max_retries=1)
+
+    record = next(
+        r for r in caplog.records
+        if "fallback_exhausted" in r.getMessage()
+    )
+    assert record.provider == "gemini"
+    assert record.targets == 2
+    assert record.attempts == 2
+    assert record.upstream_status == 503
+    assert record.retry_after == 1.25
+    assert record.retry_delay == 1.25
+    assert record.wait is None
 
 
 @pytest.mark.parametrize(
@@ -135,6 +183,7 @@ async def test_fallback_is_logged(caplog):
         (err(), True),  # retryable
         (err("provider_auth_error", 502, False, 401), True),
         (ProviderError(500, "missing_api_key", "x", False), True),
+        (ProviderError(503, "provider_circuit_open", "x", False), True),
         (ProviderError(404, "provider_bad_request", "x", False, "p", 404), True),
         (ProviderError(400, "provider_bad_request", "x", False, "p", 400), False),
         (ProviderError(400, "unsupported_content", "x", False), False),

@@ -24,7 +24,13 @@ class Settings(BaseSettings):
     # Path to the model routing YAML. Empty means app/model_routes.yaml.
     model_routes_path: str = ""
     
-    # extra="ignore" so Person B's POSTGRES_* variables in .env don't cause errors
+    # Circuit breaker
+    breaker_enabled: bool = True
+    breaker_failure_threshold: int = 5
+    breaker_cooldown_seconds: float = 30.0
+    breaker_probe_lease_seconds: float = 90.0
+
+    # Ignore extra variables from .env
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

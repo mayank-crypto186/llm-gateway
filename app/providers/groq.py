@@ -6,6 +6,7 @@ from app.providers.base import (
     ProviderError,
     error_from_httpx,
     error_from_response,
+    iter_response_lines,
     make_timeout,
 )
 from app.schemas import (
@@ -85,15 +86,19 @@ class GroqProvider(Provider):
                     raise error_from_response(self.name, resp)
 
                 done = False
-                async for line in resp.aiter_lines():
-                    line = line.strip()
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        done = True
-                        break
-                    yield ChatCompletionChunk.model_validate_json(data)
+                lines = iter_response_lines(resp)
+                try:
+                    async for line in lines:
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            done = True
+                            break
+                        yield ChatCompletionChunk.model_validate_json(data)
+                finally:
+                    await lines.aclose()
 
                 if not done:
                     raise ProviderError(
