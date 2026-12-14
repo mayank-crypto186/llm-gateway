@@ -1,192 +1,319 @@
-"""Circuit breaker state, shared across gateway instances through Redis.
+"""Redis implementation of the shared ``BreakerStore`` contract.
 
-Person A's breaker logic (policy) decides the thresholds and what counts as a failure, then calls
-this store (mechanism) for atomic state changes:
-
-    decision = await store.allow("groq", cooldown_s=30)
-    if not decision.allowed:
-        -> skip this provider (fall back to the next one)
-    try:
-        resp = await call_groq()
-        await store.record_success("groq")
-    except ProviderError:
-        await store.record_failure("groq", threshold=5)
-
-States: closed (normal) -> open (after `threshold` consecutive failures; requests are skipped)
-        -> half_open (after `cooldown_s`, a limited number of probe requests are allowed)
-        -> closed (probe succeeds) or open again (probe fails).
-
-Each transition runs as one Lua script inside Redis, so two gateway instances can never both win
-the same probe or corrupt the failure count. The scripts use Redis's own clock (TIME), so instances
-with skewed clocks still agree on when a cooldown ends.
+The application policy and its public result dataclasses live in ``app.breaker``
+on Person A's branch. This module keeps small local result types only so Person
+B's branch remains importable until those changes are integrated; when the
+shared module is available, all returned objects use its exact classes.
 """
-import logging
-from dataclasses import dataclass
 
-from app.redis_client import breaker_key
+from __future__ import annotations
+
+import importlib
+import logging
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
 
 log = logging.getLogger("gateway.breaker")
+KEY_TTL_SECONDS = 3600
 
-KEY_TTL_SECONDS = 3600  # idle breaker keys clean themselves up
 
-_NOW = """
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-"""
-
-# ARGV: cooldown_ms, max_probes, ttl      returns {allowed (1/0), state}
-_ALLOW = _NOW + """
-local state = redis.call('HGET', KEYS[1], 'state')
-if not state then state = 'closed' end
-local cooldown = tonumber(ARGV[1])
-local max_probes = tonumber(ARGV[2])
-
-if state == 'closed' then
-  return {1, 'closed'}
-end
-
-if state == 'open' then
-  local opened = tonumber(redis.call('HGET', KEYS[1], 'opened_at')) or 0
-  if now - opened >= cooldown then
-    redis.call('HSET', KEYS[1], 'state', 'half_open', 'probes', 1, 'half_open_at', now)
-    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
-    return {1, 'half_open'}
-  end
-  return {0, 'open'}
-end
-
--- half_open: allow a limited number of probes. If probes never report back (e.g. a crashed
--- instance), allow a fresh probe once another cooldown has passed so the breaker cannot get stuck.
-local probes = tonumber(redis.call('HGET', KEYS[1], 'probes')) or 0
-local since = tonumber(redis.call('HGET', KEYS[1], 'half_open_at')) or 0
-if probes < max_probes then
-  redis.call('HINCRBY', KEYS[1], 'probes', 1)
-  return {1, 'half_open'}
-end
-if now - since >= cooldown then
-  redis.call('HSET', KEYS[1], 'probes', 1, 'half_open_at', now)
-  return {1, 'half_open'}
-end
-return {0, 'half_open'}
-"""
-
-# ARGV: threshold, ttl                     returns new state
-_FAILURE = _NOW + """
-local state = redis.call('HGET', KEYS[1], 'state')
-if not state then state = 'closed' end
-local threshold = tonumber(ARGV[1])
-
-if state == 'half_open' then
-  redis.call('HSET', KEYS[1], 'state', 'open', 'opened_at', now, 'probes', 0)
-  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
-  return 'open'
-end
-if state == 'open' then
-  return 'open'   -- a late failure from a request started before the breaker opened
-end
-
-local failures = redis.call('HINCRBY', KEYS[1], 'failures', 1)
-redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
-if failures >= threshold then
-  redis.call('HSET', KEYS[1], 'state', 'open', 'opened_at', now, 'probes', 0)
-  return 'open'
-end
-return 'closed'
-"""
-
-# ARGV: ttl                                returns new state
-_SUCCESS = """
-local state = redis.call('HGET', KEYS[1], 'state')
-if not state then state = 'closed' end
-if state == 'half_open' then
-  redis.call('HSET', KEYS[1], 'state', 'closed', 'failures', 0, 'probes', 0)
-  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-  return 'closed'
-end
-if state == 'closed' then
-  redis.call('HSET', KEYS[1], 'failures', 0)   -- failures must be consecutive
-  return 'closed'
-end
-return 'open'   -- a late success while open does not close the breaker
-"""
+class _State(str, Enum):
+    CLOSED = "closed"
+    OPEN = "open"
+    HALF_OPEN = "half_open"
 
 
 @dataclass(frozen=True)
-class BreakerDecision:
+class _Change:
+    before: _State
+    after: _State
+
+    @property
+    def changed(self) -> bool:
+        return self.before is not self.after
+
+
+@dataclass(frozen=True)
+class _Permit:
     allowed: bool
-    state: str
+    probe: bool = False
+    retry_after: float = 0.0
+    change: _Change = field(default_factory=lambda: _Change(_State.CLOSED, _State.CLOSED))
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    state: _State
+    consecutive_failures: int
+    retry_in: float | None
+
+
+def _contract_types():
+    """Resolve Person A's types lazily, allowing this branch to run standalone."""
+    try:
+        module = importlib.import_module("app.breaker")
+    except ModuleNotFoundError as exc:
+        if exc.name != "app.breaker":
+            raise
+        return _State, _Permit, _Change, _Snapshot, Any
+    return module.State, module.Permit, module.Change, module.BreakerSnapshot, module.BreakerConfig
+
+
+# Resolve names for runtime type introspection as well as method annotations.
+State, Permit, Change, BreakerSnapshot, BreakerConfig = _contract_types()
+
+
+def _key(provider: str) -> str:
+    # The shared contract names circuit breaker keys ``cb:{provider}``.
+    return f"cb:{provider}"
+
+
+# All timestamps and durations are seconds supplied by the caller. Redis does
+# not consult its own clock, so stores share the caller's clock semantics.
+_ACQUIRE = r"""
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local cooldown = tonumber(ARGV[2])
+local lease = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+local state = redis.call('HGET', key, 'state') or 'closed'
+local failures = tonumber(redis.call('HGET', key, 'consecutive_failures')) or 0
+local before = state
+local opened = tonumber(redis.call('HGET', key, 'opened_at'))
+local probe_at = tonumber(redis.call('HGET', key, 'probe_started_at'))
+local retry = 0
+
+if state == 'open' then
+  opened = opened or now
+  retry = cooldown - (now - opened)
+  if retry > 0 then
+    redis.call('EXPIRE', key, ttl)
+    return {0, 0, state, before, state, retry, failures, ''}
+  end
+  state = 'half_open'
+  probe_at = nil
+elseif state == 'half_open' and probe_at ~= nil then
+  retry = lease - (now - probe_at)
+  if retry > 0 then
+    redis.call('EXPIRE', key, ttl)
+    return {0, 0, state, before, state, math.min(retry, cooldown), failures, ''}
+  end
+  probe_at = nil
+end
+
+if state == 'half_open' then
+  redis.call('HSET', key, 'state', state, 'consecutive_failures', failures,
+    'probe_started_at', now)
+  redis.call('HDEL', key, 'opened_at')
+  redis.call('EXPIRE', key, ttl)
+  return {1, 1, state, before, state, 0, failures, ''}
+end
+
+if redis.call('EXISTS', key) == 0 then
+  redis.call('HSET', key, 'state', 'closed', 'consecutive_failures', 0)
+end
+redis.call('EXPIRE', key, ttl)
+return {1, 0, 'closed', before, 'closed', 0, failures, ''}
+"""
+
+_SUCCESS = r"""
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local probe = tonumber(ARGV[2]) == 1
+local ttl = tonumber(ARGV[3])
+local state = redis.call('HGET', key, 'state') or 'closed'
+local failures = tonumber(redis.call('HGET', key, 'consecutive_failures')) or 0
+
+if state == 'half_open' and probe then
+  redis.call('HSET', key, 'state', 'closed', 'consecutive_failures', 0)
+  redis.call('HDEL', key, 'opened_at', 'probe_started_at')
+  redis.call('EXPIRE', key, ttl)
+  return {'half_open', 'closed'}
+end
+if state == 'closed' and not probe then
+  redis.call('HSET', key, 'state', 'closed', 'consecutive_failures', 0)
+  redis.call('HDEL', key, 'opened_at', 'probe_started_at')
+  redis.call('EXPIRE', key, ttl)
+end
+return {state, state}
+"""
+
+_FAILURE = r"""
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local threshold = tonumber(ARGV[2])
+local probe = tonumber(ARGV[3]) == 1
+local ttl = tonumber(ARGV[4])
+local state = redis.call('HGET', key, 'state') or 'closed'
+local failures = tonumber(redis.call('HGET', key, 'consecutive_failures')) or 0
+
+if state == 'half_open' then
+  if probe then
+    redis.call('HSET', key, 'state', 'open', 'opened_at', now,
+      'consecutive_failures', failures)
+    redis.call('HDEL', key, 'probe_started_at')
+    redis.call('EXPIRE', key, ttl)
+    return {'half_open', 'open'}
+  end
+  return {state, state}
+end
+if state == 'open' then
+  return {state, state}
+end
+if probe then
+  return {state, state}
+end
+
+failures = failures + 1
+if failures >= threshold then
+  redis.call('HSET', key, 'state', 'open', 'opened_at', now,
+    'consecutive_failures', failures)
+  redis.call('HDEL', key, 'probe_started_at')
+  redis.call('EXPIRE', key, ttl)
+  return {'closed', 'open'}
+end
+redis.call('HSET', key, 'state', 'closed', 'consecutive_failures', failures)
+redis.call('EXPIRE', key, ttl)
+return {'closed', 'closed'}
+"""
+
+_RELEASE = r"""
+local key = KEYS[1]
+local probe = tonumber(ARGV[1]) == 1
+local ttl = tonumber(ARGV[2])
+if probe and redis.call('HGET', key, 'state') == 'half_open' then
+  redis.call('HDEL', key, 'probe_started_at')
+  redis.call('EXPIRE', key, ttl)
+end
+return 1
+"""
+
+_SNAPSHOT = r"""
+local key = KEYS[1]
+local now = tonumber(ARGV[1])
+local cooldown = tonumber(ARGV[2])
+local state = redis.call('HGET', key, 'state') or 'closed'
+local failures = tonumber(redis.call('HGET', key, 'consecutive_failures')) or 0
+local retry = false
+if state == 'open' then
+  local opened = tonumber(redis.call('HGET', key, 'opened_at')) or now
+  retry = math.max(0, cooldown - (now - opened))
+end
+return {state, failures, retry}
+"""
 
 
 class RedisBreakerStore:
+    """Redis implementation with atomic per-provider transitions."""
+
     def __init__(self, client):
         self._r = client
-        self._allow = client.register_script(_ALLOW)
-        self._failure = client.register_script(_FAILURE)
+        self._acquire = client.register_script(_ACQUIRE)
         self._success = client.register_script(_SUCCESS)
+        self._failure = client.register_script(_FAILURE)
+        self._release = client.register_script(_RELEASE)
+        self._snapshot = client.register_script(_SNAPSHOT)
+    @staticmethod
+    def _change(before, after):
+        state_type, _, change_type, _, _ = _contract_types()
+        return change_type(state_type(before), state_type(after))
 
-    async def allow(self, provider: str, cooldown_s: float, max_probes: int = 1) -> BreakerDecision:
-        allowed, state = await self._allow(
-            keys=[breaker_key(provider)], args=[int(cooldown_s * 1000), max_probes, KEY_TTL_SECONDS])
-        return BreakerDecision(bool(allowed), state)
+    async def acquire(self, provider: str, cfg: BreakerConfig, now: float) -> Permit:
+        state_type, permit_type, _, _, _ = _contract_types()
+        result = await self._acquire(
+            keys=[_key(provider)],
+            args=[now, cfg.cooldown_seconds, cfg.probe_lease_seconds, KEY_TTL_SECONDS],
+        )
+        allowed, probe, state, before, after, retry, _failures, _unused = result
+        return permit_type(
+            bool(int(allowed)), bool(int(probe)), float(retry),
+            self._change(before, after),
+        )
 
-    async def record_failure(self, provider: str, threshold: int) -> str:
-        return await self._failure(keys=[breaker_key(provider)], args=[threshold, KEY_TTL_SECONDS])
+    async def record_success(
+        self, provider: str, cfg: BreakerConfig, now: float, probe: bool
+    ) -> Change:
+        result = await self._success(
+            keys=[_key(provider)],
+            args=[now, int(probe), KEY_TTL_SECONDS],
+        )
+        return self._change(*result)
 
-    async def record_success(self, provider: str) -> str:
-        return await self._success(keys=[breaker_key(provider)], args=[KEY_TTL_SECONDS])
+    async def record_failure(
+        self, provider: str, cfg: BreakerConfig, now: float, probe: bool
+    ) -> Change:
+        result = await self._failure(
+            keys=[_key(provider)],
+            args=[now, cfg.failure_threshold, int(probe), KEY_TTL_SECONDS],
+        )
+        return self._change(*result)
 
-    async def get(self, provider: str) -> dict:
-        data = await self._r.hgetall(breaker_key(provider))
-        return {
-            "state": data.get("state", "closed"),
-            "failures": int(data.get("failures", 0)),
-            "opened_at_ms": int(data["opened_at"]) if "opened_at" in data else None,
-            "probes": int(data.get("probes", 0)),
-        }
+    async def release(self, provider: str, probe: bool) -> None:
+        await self._release(keys=[_key(provider)], args=[int(probe), KEY_TTL_SECONDS])
 
-    async def reset(self, provider: str) -> None:
-        await self._r.delete(breaker_key(provider))
+    async def snapshot(
+        self, provider: str, cfg: BreakerConfig, now: float
+    ) -> BreakerSnapshot:
+        state_type, _, _, snapshot_type, _ = _contract_types()
+        state, failures, retry = await self._snapshot(
+            keys=[_key(provider)], args=[now, cfg.cooldown_seconds]
+        )
+        return snapshot_type(
+            state_type(state), int(failures),
+            None if retry is False or retry is None else float(retry)
+        )
 
 
 class FailOpenBreakerStore:
-    """Wraps a store so a Redis outage never takes the gateway down.
-
-    If Redis is unreachable the breaker cannot protect anything, so requests are allowed through
-    (retries and timeouts still apply). A broken safety net must not become the outage.
-    """
+    """Allow calls through when Redis is unavailable; log storage failures."""
 
     def __init__(self, inner):
         self._inner = inner
 
-    async def allow(self, provider: str, cooldown_s: float, max_probes: int = 1) -> BreakerDecision:
+    async def acquire(self, provider: str, cfg: BreakerConfig, now: float) -> Permit:
         try:
-            return await self._inner.allow(provider, cooldown_s, max_probes)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("breaker store unavailable, failing open", extra={"provider": provider, "error": type(exc).__name__})
-            return BreakerDecision(True, "unknown")
+            return await self._inner.acquire(provider, cfg, now)
+        except Exception:
+            log.exception("breaker store unavailable (acquire) provider=%s; allowing", provider)
+            _, permit_type, _, _, _ = _contract_types()
+            return permit_type(True)
 
-    async def record_failure(self, provider: str, threshold: int) -> str:
+    async def record_success(
+        self, provider: str, cfg: BreakerConfig, now: float, probe: bool
+    ) -> Change:
         try:
-            return await self._inner.record_failure(provider, threshold)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("breaker store unavailable", extra={"provider": provider, "error": type(exc).__name__})
-            return "unknown"
+            return await self._inner.record_success(provider, cfg, now, probe)
+        except Exception:
+            log.exception("breaker store unavailable (success) provider=%s", provider)
+            return self._unchanged()
 
-    async def record_success(self, provider: str) -> str:
+    async def record_failure(
+        self, provider: str, cfg: BreakerConfig, now: float, probe: bool
+    ) -> Change:
         try:
-            return await self._inner.record_success(provider)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("breaker store unavailable", extra={"provider": provider, "error": type(exc).__name__})
-            return "unknown"
+            return await self._inner.record_failure(provider, cfg, now, probe)
+        except Exception:
+            log.exception("breaker store unavailable (failure) provider=%s", provider)
+            return self._unchanged()
 
-    async def get(self, provider: str) -> dict:
+    async def release(self, provider: str, probe: bool) -> None:
         try:
-            return await self._inner.get(provider)
-        except Exception:  # noqa: BLE001
-            return {"state": "unknown", "failures": 0, "opened_at_ms": None, "probes": 0}
+            await self._inner.release(provider, probe)
+        except Exception:
+            log.exception("breaker store unavailable (release) provider=%s", provider)
 
-    async def reset(self, provider: str) -> None:
+    async def snapshot(
+        self, provider: str, cfg: BreakerConfig, now: float
+    ) -> BreakerSnapshot:
         try:
-            await self._inner.reset(provider)
-        except Exception:  # noqa: BLE001
-            pass
+            return await self._inner.snapshot(provider, cfg, now)
+        except Exception:
+            log.exception("breaker store unavailable (snapshot) provider=%s", provider)
+            # CircuitBreakers.state_name() maps this failure to "unknown".
+            raise
+
+    @staticmethod
+    def _unchanged():
+        state_type, _, change_type, _, _ = _contract_types()
+        return change_type(state_type.CLOSED, state_type.CLOSED)

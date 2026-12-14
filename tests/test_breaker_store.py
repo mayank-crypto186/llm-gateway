@@ -1,13 +1,18 @@
-"""Breaker store tests run the real Lua scripts against fakeredis (no Redis server needed)."""
+"""Focused Redis store tests for the shared BreakerStore protocol."""
 import asyncio
+from types import SimpleNamespace
 
-import fakeredis
 import fakeredis.aioredis
 import pytest
 
 from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
 
-COOLDOWN = 0.2   # seconds; kept short so tests are quick
+CFG = SimpleNamespace(
+    failure_threshold=3,
+    cooldown_seconds=30.0,
+    probe_lease_seconds=10.0,
+)
+KEY = "cb:groq"
 
 
 @pytest.fixture
@@ -24,146 +29,144 @@ def store(server):
     return RedisBreakerStore(new_client(server))
 
 
-async def open_breaker(store, provider="groq", threshold=3):
-    for _ in range(threshold):
-        await store.record_failure(provider, threshold)
+async def open_breaker(store, provider="groq", now=100.0):
+    for i in range(CFG.failure_threshold):
+        await store.record_failure(provider, CFG, now + i, False)
 
 
-async def test_closed_by_default(store):
-    d = await store.allow("groq", COOLDOWN)
-    assert d.allowed and d.state == "closed"
+@pytest.mark.asyncio
+async def test_closed_state_and_shared_schema(store):
+    permit = await store.acquire("groq", CFG, 100.0)
+    assert permit.allowed and not permit.probe
+    assert await store._r.hgetall(KEY) == {
+        "state": "closed",
+        "consecutive_failures": "0",
+    }
 
 
-async def test_opens_after_threshold_consecutive_failures(store):
-    assert await store.record_failure("groq", 3) == "closed"
-    assert await store.record_failure("groq", 3) == "closed"
-    assert await store.record_failure("groq", 3) == "open"
-    d = await store.allow("groq", COOLDOWN)
-    assert not d.allowed and d.state == "open"
+@pytest.mark.asyncio
+async def test_threshold_opens_and_snapshot_uses_caller_clock(store):
+    for now in (100.0, 101.0):
+        change = await store.record_failure("groq", CFG, now, False)
+        assert not change.changed
+    change = await store.record_failure("groq", CFG, 102.0, False)
+    assert change.changed and change.before.value == "closed" and change.after.value == "open"
+    permit = await store.acquire("groq", CFG, 112.0)
+    assert not permit.allowed and permit.retry_after == pytest.approx(20.0)
+    snapshot = await store.snapshot("groq", CFG, 112.0)
+    assert snapshot.state.value == "open"
+    assert snapshot.consecutive_failures == 3
+    assert snapshot.retry_in == pytest.approx(20.0)
 
 
-async def test_success_resets_the_failure_streak(store):
-    await store.record_failure("groq", 3)
-    await store.record_failure("groq", 3)
-    await store.record_success("groq")
-    await store.record_failure("groq", 3)
-    await store.record_failure("groq", 3)
-    assert (await store.get("groq"))["state"] == "closed"   # never 3 in a row
-
-
-async def test_after_cooldown_exactly_one_probe_is_allowed(store):
-    await open_breaker(store)
-    await asyncio.sleep(COOLDOWN + 0.05)
-    first = await store.allow("groq", COOLDOWN)
-    second = await store.allow("groq", COOLDOWN)
-    assert first.allowed and first.state == "half_open"
-    assert not second.allowed and second.state == "half_open"
-
-
-async def test_successful_probe_closes_the_breaker(store):
-    await open_breaker(store)
-    await asyncio.sleep(COOLDOWN + 0.05)
-    await store.allow("groq", COOLDOWN)
-    assert await store.record_success("groq") == "closed"
-    assert (await store.allow("groq", COOLDOWN)).allowed
-    assert (await store.get("groq"))["failures"] == 0
-
-
-async def test_failed_probe_reopens_and_restarts_cooldown(store):
-    await open_breaker(store)
-    await asyncio.sleep(COOLDOWN + 0.05)
-    await store.allow("groq", COOLDOWN)
-    assert await store.record_failure("groq", 3) == "open"
-    d = await store.allow("groq", COOLDOWN)       # cooldown restarted, so still blocked
-    assert not d.allowed and d.state == "open"
-
-
-async def test_concurrent_callers_only_one_wins_the_probe(store):
-    await open_breaker(store)
-    await asyncio.sleep(COOLDOWN + 0.05)
-    results = await asyncio.gather(*[store.allow("groq", COOLDOWN) for _ in range(25)])
-    assert sum(r.allowed for r in results) == 1
-
-
-async def test_max_probes_can_be_raised(store):
-    await open_breaker(store)
-    await asyncio.sleep(COOLDOWN + 0.05)
-    results = [await store.allow("groq", COOLDOWN, max_probes=3) for _ in range(5)]
-    assert [r.allowed for r in results] == [True, True, True, False, False]
-
-
-async def test_probe_that_never_reports_back_does_not_wedge_the_breaker(store):
-    await open_breaker(store)
-    await asyncio.sleep(COOLDOWN + 0.05)
-    assert (await store.allow("groq", COOLDOWN)).allowed          # probe starts, then "crashes"
-    assert not (await store.allow("groq", COOLDOWN)).allowed
-    await asyncio.sleep(COOLDOWN + 0.05)
-    assert (await store.allow("groq", COOLDOWN)).allowed          # a new probe is allowed
-
-
-async def test_late_events_while_open_do_not_change_state(store):
-    await open_breaker(store)
-    assert await store.record_success("groq") == "open"           # late success from an old request
-    assert await store.record_failure("groq", 3) == "open"
-    assert (await store.get("groq"))["state"] == "open"
-
-
-async def test_providers_are_independent(store):
-    await open_breaker(store, "groq")
-    assert not (await store.allow("groq", COOLDOWN)).allowed
-    assert (await store.allow("gemini", COOLDOWN)).allowed
-
-
-async def test_state_is_shared_between_gateway_instances(server):
-    instance_a = RedisBreakerStore(new_client(server))
-    instance_b = RedisBreakerStore(new_client(server))   # a second gateway process, same Redis
-    await open_breaker(instance_a)
-    d = await instance_b.allow("groq", COOLDOWN)
-    assert not d.allowed and d.state == "open"
-
-
-async def test_get_returns_a_snapshot(store):
-    await store.record_failure("groq", 5)
-    await store.record_failure("groq", 5)
-    snap = await store.get("groq")
-    assert snap["state"] == "closed" and snap["failures"] == 2 and snap["opened_at_ms"] is None
-    await open_breaker(store, "gemini")
-    assert (await store.get("gemini"))["opened_at_ms"] is not None
-
-
-async def test_reset_clears_state(store):
-    await open_breaker(store)
-    await store.reset("groq")
-    assert (await store.allow("groq", COOLDOWN)).allowed
-
-
-async def test_keys_expire_so_idle_breakers_clean_up(server):
+@pytest.mark.asyncio
+async def test_consecutive_success_resets_failures_and_refreshes_ttl(server):
     client = new_client(server)
     store = RedisBreakerStore(client)
-    await store.record_failure("groq", 5)
-    assert 0 < await client.ttl("gw:breaker:groq") <= 3600
+    await store.record_failure("groq", CFG, 1.0, False)
+    await client.expire(KEY, 100)
+    change = await store.record_success("groq", CFG, 2.0, False)
+    assert not change.changed
+    assert await client.hget(KEY, "consecutive_failures") == "0"
+    assert await client.ttl(KEY) > 100
 
 
-# ---------- fail-open behavior ----------
+@pytest.mark.asyncio
+async def test_probe_acquire_success_and_failure_transitions(store):
+    await open_breaker(store)
+    denied = await store.acquire("groq", CFG, 131.0)
+    assert not denied.allowed
+    probe = await store.acquire("groq", CFG, 132.0)
+    assert probe.allowed and probe.probe
+    assert not (await store.acquire("groq", CFG, 132.1)).allowed
+    change = await store.record_success("groq", CFG, 133.0, True)
+    assert change.before.value == "half_open" and change.after.value == "closed"
+    assert (await store.snapshot("groq", CFG, 131.0)).consecutive_failures == 0
+
+    await open_breaker(store, now=200.0)
+    probe = await store.acquire("groq", CFG, 232.0)
+    assert probe.probe
+    change = await store.record_failure("groq", CFG, 233.0, True)
+    assert change.before.value == "half_open" and change.after.value == "open"
+    assert not (await store.acquire("groq", CFG, 262.0)).allowed
+    assert (await store.acquire("groq", CFG, 263.0)).probe
+
+
+@pytest.mark.asyncio
+async def test_expired_probe_lease_can_be_replaced(server):
+    client = new_client(server)
+    store = RedisBreakerStore(client)
+    await open_breaker(store)
+
+    first = await store.acquire("groq", CFG, 132.0)
+    assert first.probe
+    replacement = await store.acquire("groq", CFG, 143.0)
+    assert replacement.probe
+
+
+@pytest.mark.asyncio
+async def test_concurrent_half_open_acquires_allow_exactly_one_probe(server):
+    store = RedisBreakerStore(new_client(server))
+    await open_breaker(store)
+
+    results = await asyncio.gather(
+        *(store.acquire("groq", CFG, 132.0) for _ in range(32))
+    )
+
+    allowed = [permit for permit in results if permit.allowed]
+    denied = [permit for permit in results if not permit.allowed]
+    assert len(allowed) == 1
+    assert allowed[0].probe
+    assert len(denied) == 31
+    assert all(not permit.probe for permit in denied)
+
+
+@pytest.mark.asyncio
+async def test_release_frees_only_its_probe_lease(server):
+    client = new_client(server)
+    store = RedisBreakerStore(client)
+    await open_breaker(store)
+    await store.acquire("groq", CFG, 132.0)
+    await store.release("groq", True)
+    permit = await store.acquire("groq", CFG, 132.1)
+    assert permit.allowed and permit.probe
+
+
+@pytest.mark.asyncio
+async def test_late_non_probe_events_do_not_change_half_open_state(store):
+    await open_breaker(store)
+    await store.acquire("groq", CFG, 132.0)
+    assert not (await store.record_failure("groq", CFG, 133.0, False)).changed
+    assert not (await store.record_success("groq", CFG, 134.0, False)).changed
+
+
+@pytest.mark.asyncio
+async def test_providers_are_independent(store):
+    await open_breaker(store, "groq")
+    assert not (await store.acquire("groq", CFG, 110.0)).allowed
+    assert (await store.acquire("gemini", CFG, 110.0)).allowed
+
+
+@pytest.mark.asyncio
+async def test_keys_refresh_to_one_hour_ttl_on_mutations(store):
+    await store.record_failure("groq", CFG, 100.0, False)
+    assert 0 < await store._r.ttl(KEY) <= 3600
+    await store.acquire("groq", CFG, 101.0)
+    assert 0 < await store._r.ttl(KEY) <= 3600
+
 
 class BrokenStore:
-    async def allow(self, *a, **k):
+    async def acquire(self, *args, **kwargs):
         raise ConnectionError("redis down")
 
-    record_failure = record_success = get = reset = allow
+    record_failure = record_success = release = snapshot = acquire
 
 
-async def test_fail_open_allows_requests_when_redis_is_down():
+@pytest.mark.asyncio
+async def test_fail_open_preserves_protocol_and_allows_calls():
     store = FailOpenBreakerStore(BrokenStore())
-    d = await store.allow("groq", 30)
-    assert d.allowed and d.state == "unknown"
-    assert await store.record_failure("groq", 5) == "unknown"     # does not raise
-    assert await store.record_success("groq") == "unknown"
-    assert (await store.get("groq"))["state"] == "unknown"
-    await store.reset("groq")
-
-
-async def test_fail_open_passes_through_when_healthy(server):
-    store = FailOpenBreakerStore(RedisBreakerStore(new_client(server)))
-    await open_breaker(store)
-    assert not (await store.allow("groq", COOLDOWN)).allowed
+    permit = await store.acquire("groq", CFG, 1.0)
+    assert permit.allowed and not permit.probe
+    await store.release("groq", permit.probe)
+    with pytest.raises(ConnectionError, match="redis down"):
+        await store.snapshot("groq", CFG, 1.0)
