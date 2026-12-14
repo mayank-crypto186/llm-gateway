@@ -49,7 +49,7 @@
 
 ### Validation Results
 
-- Full regression suite: 318 passed, 0 failed, 3 dependency deprecation warnings.
+- Full regression suite: 327 passed, 0 failed, 3 dependency deprecation warnings.
 - Retry and end-to-end suite: 64 passed.
 - Shared contract tests cover in-memory and Redis breaker stores.
 - Automated tests verify probe concurrency, lease expiry, stale probe fencing and provider isolation.

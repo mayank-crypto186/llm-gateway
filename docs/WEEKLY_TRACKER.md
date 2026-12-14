@@ -31,7 +31,7 @@
 - [x] Manual fallback routing verification
 - [x] Merge conflicts resolved
 - [x] Production code verified against main
-- [x] Full regression suite — 318 passed, 0 failed
+- [x] Full regression suite — 327 passed, 0 failed
 - [x] Documentation updated
 - [ ] Successful live provider recovery demonstration
 - [ ] Successful live Groq fallback demonstration
