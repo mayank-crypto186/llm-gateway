@@ -301,3 +301,11 @@ A dependency failure should make the instance unready; it should not be treated 
 - Supported reporting values are closed, open, half_open, disabled and unknown.
 - Circuit-open rejections are excluded from provider-call metrics.
 - Redis readiness is checked independently through `/ready`.
+
+Accounting: the health tracker and the circuit breaker both cover the whole stream,
+not only opening it. The breaker permit is acquired before the first chunk and held
+until the stream ends. When it ends, the outcome is recorded using the shared failure
+policy (`ProviderError.counts_against_provider`): provider-side failures count
+against the provider, client or neutral errors do not. A client disconnect releases a
+half-open probe without a verdict. Retries and fallback still apply only before the
+first chunk.

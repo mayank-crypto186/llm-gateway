@@ -5,7 +5,8 @@ import time
 import httpx
 import pytest
 import respx
-
+import anyio
+from starlette.requests import ClientDisconnect
 from app.config import settings
 from app.breaker import BreakerConfig, InMemoryBreakerStore, State
 from app.provider_health import HealthTracker
@@ -641,11 +642,15 @@ async def test_mid_stream_breaker_outcome_uses_shared_failure_policy(
 async def test_client_disconnect_closes_guarded_stream_and_releases_probe(
     monkeypatch,
 ):
-    cfg = configure_stream_breaker(monkeypatch, threshold=1, cooldown=0.01)
+    cfg = configure_stream_breaker(
+        monkeypatch, threshold=1, cooldown=0.01
+    )
     store = InMemoryBreakerStore()
+
     await open_stream_breaker(
         store, cfg, "groq", opened_at=time.time() - 5
     )
+
     closed = False
     health = HealthTracker()
 
@@ -665,23 +670,38 @@ async def test_client_disconnect_closes_guarded_stream_and_releases_probe(
         health,
         breaker_store=store,
     )
+
     body = response.body_iterator
-    await body.__anext__()
+    assert "first" in await body.__anext__()
+
+    before = await store.snapshot("groq", cfg, time.time())
     probe_id = store._states["groq"].probe_id
+
+    assert before.state is State.HALF_OPEN
     assert probe_id is not None
 
     await body.aclose()
 
+    after = await store.snapshot("groq", cfg, time.time())
     state = store._states["groq"]
+
     assert closed is True
-    assert state.state is State.HALF_OPEN
+    assert after.state is State.HALF_OPEN
+    assert after.consecutive_failures == before.consecutive_failures
     assert state.probe_id is None
-    assert health.provider_status("groq")["total_calls"] == 0
+
+    provider_health = health.provider_status("groq")
+    assert provider_health["total_calls"] == 0
+    assert provider_health["window"]["errors"] == 0
+
     replacement = await store.acquire("groq", cfg, time.time())
-    assert replacement.allowed and replacement.probe
+
+    assert replacement.allowed
+    assert replacement.probe
+    assert replacement.probe_id is not None
     assert replacement.probe_id != probe_id
 
-
+    await store.release("groq", replacement.probe_id)
 @pytest.mark.asyncio
 async def test_cancellation_before_first_chunk_releases_probe(monkeypatch):
     cfg = configure_stream_breaker(monkeypatch, threshold=1, cooldown=0.01)
@@ -788,3 +808,210 @@ async def test_open_groq_stream_falls_back_to_healthy_gemini(monkeypatch):
     assert (await store.snapshot("gemini", cfg, time.time())).state is State.CLOSED
     assert health.provider_status("groq")["total_calls"] == 0
     assert health.provider_status("gemini")["total_calls"] == 1
+@pytest.mark.asyncio
+async def test_repeated_mid_stream_failures_open_breaker(monkeypatch):
+    cfg = configure_stream_breaker(
+        monkeypatch, threshold=2, cooldown=60.0
+    )
+    monkeypatch.setattr(settings, "retry_max_retries", 0)
+
+    store = InMemoryBreakerStore()
+    health = HealthTracker()
+    calls = 0
+
+    class FailingProvider:
+        async def stream(self, _req):
+            nonlocal calls
+            calls += 1
+            yield mk("first")
+            raise ProviderError(
+                502, "stream_truncated", "connection dropped", False, "groq"
+            )
+
+    providers = {"groq": FailingProvider()}
+    targets = [Target("groq", "test-model")]
+
+    for expected_failures in (1, 2):
+        response = await stream_response(
+            providers,
+            targets,
+            req_for("test-model"),
+            health,
+            breaker_store=store,
+        )
+
+        body = response.body_iterator
+
+        first = await body.__anext__()
+        assert "first" in first
+
+        snapshot = await store.snapshot("groq", cfg, time.time())
+        assert snapshot.consecutive_failures == expected_failures - 1
+
+        events = [event async for event in body]
+
+        assert len(events) == 1
+        assert "[DONE]" not in "".join(events)
+        assert json.loads(events[-1][6:])["error"]["code"] == "stream_truncated"
+
+        snapshot = await store.snapshot("groq", cfg, time.time())
+
+        assert snapshot.consecutive_failures == expected_failures
+
+        expected_state = (
+            State.CLOSED if expected_failures == 1 else State.OPEN
+        )
+        assert snapshot.state is expected_state
+
+    with pytest.raises(ProviderError) as exc:
+        await stream_response(
+            providers,
+            targets,
+            req_for("test-model"),
+            health,
+            breaker_store=store,
+        )
+
+    assert exc.value.code == "provider_circuit_open"
+    assert exc.value.status_code == 503
+    assert calls == 2
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "disconnect_at",
+    ["headers", "body", "cancelled_send"],
+)
+async def test_asgi_disconnect_releases_half_open_probe(
+    monkeypatch, disconnect_at
+):
+    cfg = configure_stream_breaker(
+        monkeypatch,
+        threshold=1,
+        cooldown=0.01,
+        probe_lease=60.0,
+    )
+
+    inner = InMemoryBreakerStore()
+
+    await open_stream_breaker(
+        inner, cfg, "groq", opened_at=time.time() - 5
+    )
+
+    store = RecordingBreakerStore(inner)
+    health = HealthTracker()
+    closed = 0
+    sent = []
+
+    class FakeProvider:
+        async def stream(self, _req):
+            nonlocal closed
+            try:
+                yield mk("first")
+                yield mk("second")
+                await asyncio.Event().wait()
+            finally:
+                await anyio.sleep(0)
+                closed += 1
+
+    response = await stream_response(
+        {"groq": FakeProvider()},
+        [Target("groq", "test-model")],
+        req_for("test-model"),
+        health,
+        breaker_store=store,
+    )
+
+    before = await store.snapshot(
+        "groq", cfg, time.time()
+    )
+    probe_id = inner._states["groq"].probe_id
+
+    assert before.state is State.HALF_OPEN
+    assert probe_id is not None
+
+    scope = {
+        "type": "http",
+        "asgi": {
+            "version": "3.0",
+            "spec_version": "2.4",
+        },
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [],
+    }
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    with anyio.CancelScope() as cancel_scope:
+
+        async def send(message):
+            if (
+                disconnect_at == "headers"
+                and message["type"] == "http.response.start"
+            ):
+                raise OSError("client disconnected")
+
+            if message["type"] == "http.response.body":
+                if sent and disconnect_at == "body":
+                    raise OSError("client disconnected")
+
+                if sent and disconnect_at == "cancelled_send":
+                    cancel_scope.cancel()
+                    await anyio.sleep(0)
+
+                sent.append(message["body"])
+
+        if disconnect_at == "cancelled_send":
+            await response(scope, receive, send)
+        else:
+            with pytest.raises(ClientDisconnect):
+                await response(scope, receive, send)
+
+    assert closed == 1
+
+    if disconnect_at != "headers":
+        assert len(sent) == 1
+        assert b"first" in sent[0]
+
+    after = await store.snapshot(
+        "groq", cfg, time.time()
+    )
+
+    assert after.state is State.HALF_OPEN
+    assert (
+        after.consecutive_failures
+        == before.consecutive_failures
+    )
+
+    assert inner._states["groq"].probe_id is None
+
+    assert store.events == [
+        "acquire",
+        ("release", probe_id),
+    ]
+
+    assert health.snapshot()["data"] == []
+
+    # Repeated closure must not record another outcome.
+    await response.body_iterator.aclose()
+    await response.upstream.aclose()
+
+    assert closed == 1
+    assert store.events == [
+        "acquire",
+        ("release", probe_id),
+    ]
+
+    replacement = await store.acquire(
+        "groq", cfg, time.time()
+    )
+
+    assert replacement.allowed
+    assert replacement.probe
+    assert replacement.probe_id != probe_id
+
+    await store.release(
+        "groq", replacement.probe_id
+    )
