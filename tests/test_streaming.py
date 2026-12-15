@@ -5,7 +5,8 @@ import time
 import httpx
 import pytest
 import respx
-
+import anyio
+from starlette.requests import ClientDisconnect
 from app.config import settings
 from app.breaker import BreakerConfig, InMemoryBreakerStore, State
 from app.provider_health import HealthTracker
@@ -874,3 +875,143 @@ async def test_repeated_mid_stream_failures_open_breaker(monkeypatch):
     assert exc.value.code == "provider_circuit_open"
     assert exc.value.status_code == 503
     assert calls == 2
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "disconnect_at",
+    ["headers", "body", "cancelled_send"],
+)
+async def test_asgi_disconnect_releases_half_open_probe(
+    monkeypatch, disconnect_at
+):
+    cfg = configure_stream_breaker(
+        monkeypatch,
+        threshold=1,
+        cooldown=0.01,
+        probe_lease=60.0,
+    )
+
+    inner = InMemoryBreakerStore()
+
+    await open_stream_breaker(
+        inner, cfg, "groq", opened_at=time.time() - 5
+    )
+
+    store = RecordingBreakerStore(inner)
+    health = HealthTracker()
+    closed = 0
+    sent = []
+
+    class FakeProvider:
+        async def stream(self, _req):
+            nonlocal closed
+            try:
+                yield mk("first")
+                yield mk("second")
+                await asyncio.Event().wait()
+            finally:
+                await anyio.sleep(0)
+                closed += 1
+
+    response = await stream_response(
+        {"groq": FakeProvider()},
+        [Target("groq", "test-model")],
+        req_for("test-model"),
+        health,
+        breaker_store=store,
+    )
+
+    before = await store.snapshot(
+        "groq", cfg, time.time()
+    )
+    probe_id = inner._states["groq"].probe_id
+
+    assert before.state is State.HALF_OPEN
+    assert probe_id is not None
+
+    scope = {
+        "type": "http",
+        "asgi": {
+            "version": "3.0",
+            "spec_version": "2.4",
+        },
+        "http_version": "1.1",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [],
+    }
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    with anyio.CancelScope() as cancel_scope:
+
+        async def send(message):
+            if (
+                disconnect_at == "headers"
+                and message["type"] == "http.response.start"
+            ):
+                raise OSError("client disconnected")
+
+            if message["type"] == "http.response.body":
+                if sent and disconnect_at == "body":
+                    raise OSError("client disconnected")
+
+                if sent and disconnect_at == "cancelled_send":
+                    cancel_scope.cancel()
+                    await anyio.sleep(0)
+
+                sent.append(message["body"])
+
+        if disconnect_at == "cancelled_send":
+            await response(scope, receive, send)
+        else:
+            with pytest.raises(ClientDisconnect):
+                await response(scope, receive, send)
+
+    assert closed == 1
+
+    if disconnect_at != "headers":
+        assert len(sent) == 1
+        assert b"first" in sent[0]
+
+    after = await store.snapshot(
+        "groq", cfg, time.time()
+    )
+
+    assert after.state is State.HALF_OPEN
+    assert (
+        after.consecutive_failures
+        == before.consecutive_failures
+    )
+
+    assert inner._states["groq"].probe_id is None
+
+    assert store.events == [
+        "acquire",
+        ("release", probe_id),
+    ]
+
+    assert health.snapshot()["data"] == []
+
+    # Repeated closure must not record another outcome.
+    await response.body_iterator.aclose()
+    await response.upstream.aclose()
+
+    assert closed == 1
+    assert store.events == [
+        "acquire",
+        ("release", probe_id),
+    ]
+
+    replacement = await store.acquire(
+        "groq", cfg, time.time()
+    )
+
+    assert replacement.allowed
+    assert replacement.probe
+    assert replacement.probe_id != probe_id
+
+    await store.release(
+        "groq", replacement.probe_id
+    )

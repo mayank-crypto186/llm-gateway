@@ -50,8 +50,8 @@
 
 **Verification:**
 - Syntax compilation: Passed.
-- Streaming tests: 34 passed.
-- Full regression suite: 340 passed, 3 dependency deprecation warnings.
+- Streaming tests: 38 passed.
+- Full regression suite: 344 passed, 3 dependency deprecation warnings.
 - Manual healthy stream: 7 chunks followed by `[DONE]`.
 - Manual failed stream: 3 chunks followed by `provider_unreachable`, without `[DONE]`.
 - Client disconnection: Verified after 1 and 5 chunks without provider failure logs.
@@ -59,3 +59,10 @@
   circuit-breaker failure count and open the circuit.
 - Verified client disconnection preserves the failure count,
   releases the half-open probe and permits a replacement probe.
+
+- Added explicit ASGI response-level streaming cleanup.
+- Verified header and mid-stream OSError disconnects.
+- Verified cancellation-safe cleanup and repeated closure.
+- Confirmed unchanged breaker failure counts.
+- Verified half-open probe release and replacement probe acquisition.
+- Full regression suite: 344 tests passed.

@@ -77,8 +77,8 @@
 
 ### Validation Results
 
-- 34 streaming-specific tests passed.
-- Full regression suite: 340 passed, 3 dependency deprecation warnings.
+- 38 streaming-specific tests passed.
+- Full regression suite: 344 passed, 3 dependency deprecation warnings.
 - Healthy streaming verified with 7 chunks and `[DONE]`.
 - Mid-stream connection failure verified with a structured `provider_unreachable` error and no `[DONE]`.
 - Client disconnections verified after 1 and 5 chunks.
@@ -92,3 +92,10 @@
   circuit-breaker failure count and open the circuit.
 - Verified client disconnection preserves the failure count,
   releases the half-open probe and permits a replacement probe.
+
+  - Added explicit ASGI response-level streaming cleanup.
+- Verified header and mid-stream OSError disconnects.
+- Verified cancellation-safe cleanup and repeated closure.
+- Confirmed unchanged breaker failure counts.
+- Verified half-open probe release and replacement probe acquisition.
+- Full regression suite: 344 tests passed.
