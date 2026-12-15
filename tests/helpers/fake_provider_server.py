@@ -10,7 +10,7 @@ import time
 import httpx
 import uvicorn
 
-from tools.fake_provider.main import app
+from tools.fake_provider.main import app as default_app
 
 
 def _free_port() -> int:
@@ -20,9 +20,10 @@ def _free_port() -> int:
 
 
 class FakeProvider:
-    def __init__(self):
+    def __init__(self, app=None):
         self.port = _free_port()
-        self.server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning"))
+        self.app = app or default_app
+        self.server = uvicorn.Server(uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="warning"))
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
     @property
@@ -52,6 +53,17 @@ class FakeProvider:
 
     def reset(self):
         httpx.post(f"{self.base_url}/_control/reset").raise_for_status()
+
+    async def wait_until_held(self, timeout: float = 5.0) -> bool:
+        """Wait until a request reaches a fake provider configured with hold_response."""
+        import asyncio
+
+        event = self.app.state.fake_provider.request_started
+        return await asyncio.to_thread(event.wait, timeout)
+
+    def release_held_request(self):
+        """Release a request blocked by the hold_response test control."""
+        self.app.state.fake_provider.release_request.set()
 
     def stats(self) -> dict:
         return httpx.get(f"{self.base_url}/_control").json()["stats"]
