@@ -24,20 +24,55 @@ async def sse_stream(
     rest: AsyncIterator[ChatCompletionChunk],
     upstream=None,
 ):
-    """Send chunks and close the upstream stream."""
-    completed = False
+    """Send chunks and close the upstream stream.
+
+    Exactly one of these ends the stream:
+    - success: all chunks, then `data: [DONE]`
+    - failure: one SSE error event (standard error body) and no `[DONE]`
+    - client disconnect: nothing more is sent (the generator is closed)
+
+    `rest` is closed first, then `upstream` (the guarded stream holding the
+    breaker permit), so the permit is always released. The outcome is logged.
+    """
+    outcome = "disconnected"  # stays this way if the client goes away mid-stream
+    chunks = 0
 
     try:
+        chunks += 1
         yield sse(first.model_dump_json(exclude_none=True))
 
         async for chunk in rest:
+            chunks += 1
             yield sse(chunk.model_dump_json(exclude_none=True))
 
         yield sse("[DONE]")
-        completed = True
+        outcome = "completed"
 
     except ProviderError as err:
+        # Headers have already been sent, so the status can't change. Report the
+        # failure as an event; never retry or redirect (text was already
+        # delivered). No [DONE] follows, so clients can tell the stream is incomplete.
+        outcome = "error"
+        logger.warning(
+            "stream_failed provider=%s code=%s chunks=%d", err.provider, err.code, chunks
+        )
         yield sse(json.dumps(err.to_dict()))
+
+    except Exception:
+        # A bug or an unexpected failure. Without this the connection would just
+        # break with no explanation. The client gets a generic error (no internal
+        # details); the full traceback goes to the log.
+        outcome = "error"
+        logger.exception(
+            "stream_failed provider=unknown code=stream_internal_error chunks=%d", chunks
+        )
+        internal = ProviderError(
+            500,
+            "stream_internal_error",
+            "Internal error while streaming the response",
+            False,
+        )
+        yield sse(json.dumps(internal.to_dict()))
 
     finally:
         try:
@@ -46,7 +81,12 @@ async def sse_stream(
             if upstream is not None:
                 await upstream.aclose()
 
-        logger.info("SSE stream closed (completed=%s)", completed)
+        logger.info(
+            "SSE stream closed (completed=%s, outcome=%s, chunks=%d)",
+            outcome == "completed",
+            outcome,
+            chunks,
+        )
 
 
 async def stream_response(
