@@ -61,3 +61,41 @@
 - Successful live Groq fallback was blocked by a missing API key.
 - Production code matches the fetched main branch.
 - Git diff checks passed.
+
+## Week 2 — Day 5: Mid-stream Failure Handling
+
+### Architecture Decisions
+
+| Decision | Rationale |
+|---|---|
+| Structured SSE errors | Report provider failures after streaming has started. |
+| No retry or fallback after first chunk | Prevent duplicate or inconsistent responses. |
+| Generic internal error event | Avoid exposing unexpected internal exception details. |
+| Explicit stream outcomes | Distinguish completed, failed and disconnected streams. |
+| Full-stream accounting | Preserve provider health and circuit-breaker tracking throughout streaming. |
+| Neutral client disconnections | Release upstream resources without penalizing provider health. |
+
+### Validation Results
+
+- 38 streaming-specific tests passed.
+- Full regression suite: 344 passed, 3 dependency deprecation warnings.
+- Healthy streaming verified with 7 chunks and `[DONE]`.
+- Mid-stream connection failure verified with a structured `provider_unreachable` error and no `[DONE]`.
+- Client disconnections verified after 1 and 5 chunks.
+
+### Known Limitations
+
+- Retry and fallback are unavailable after the first streamed chunk.
+- Manual failure injection was performed using the fake provider rather than live providers.
+
+- Verified repeated mid-stream provider failures increment the
+  circuit-breaker failure count and open the circuit.
+- Verified client disconnection preserves the failure count,
+  releases the half-open probe and permits a replacement probe.
+
+  - Added explicit ASGI response-level streaming cleanup.
+- Verified header and mid-stream OSError disconnects.
+- Verified cancellation-safe cleanup and repeated closure.
+- Confirmed unchanged breaker failure counts.
+- Verified half-open probe release and replacement probe acquisition.
+- Full regression suite: 344 tests passed.

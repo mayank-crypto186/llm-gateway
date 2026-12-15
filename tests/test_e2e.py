@@ -770,3 +770,65 @@ async def test_client_errors_do_not_trip_the_circuit(client):
     )
     assert snapshot.state is State.CLOSED
     assert snapshot.consecutive_failures == 0
+
+# ---------- mid-stream failures, end to end ----------
+def stream_then_fail(first: bytes, error: Exception):
+    async def body():
+        yield first
+        raise error
+
+    return body()
+
+
+@pytest.mark.parametrize(
+    "error_cls, code",
+    [
+        (httpx.ReadTimeout, "provider_timeout"),
+        (httpx.RemoteProtocolError, "provider_unreachable"),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_failure_after_the_first_chunk_is_reported_not_retried(client, error_cls, code):
+    body = stream_then_fail(sse_body(gemini_event("Hel")), error_cls("mid-stream failure"))
+    gemini = respx.route(
+        method="POST", path=f"{GEMINI_PATH}:streamGenerateContent"
+    ).mock(return_value=httpx.Response(200, content=body, headers=SSE_HEADERS))
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "e2e-chain", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200  # headers were already sent
+    assert resp.headers["x-gateway-provider"] == "gemini"
+    assert resp.headers["x-gateway-fallbacks"] == "0"
+    events = parse_sse(resp.text)
+    assert "[DONE]" not in events
+    assert stream_text(events[:-1]) == "Hel"  # the text delivered before the failure
+    assert json.loads(events[-1])["error"]["code"] == code
+    assert gemini.call_count == 1  # not retried
+    assert not groq.called  # not redirected
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_garbled_data_after_the_first_chunk_is_reported(client):
+    body = sse_body(gemini_event("Hel")) + b"data: {not json\n\n"
+    gemini = respx.route(
+        method="POST", path=f"{GEMINI_PATH}:streamGenerateContent"
+    ).mock(return_value=httpx.Response(200, content=body, headers=SSE_HEADERS))
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "e2e-chain", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    events = parse_sse(resp.text)
+    assert "[DONE]" not in events
+    assert json.loads(events[-1])["error"]["code"] == "invalid_stream_data"
+    assert gemini.call_count == 1
+    assert not groq.called
