@@ -55,3 +55,7 @@
 - Manual healthy stream: 7 chunks followed by `[DONE]`.
 - Manual failed stream: 3 chunks followed by `provider_unreachable`, without `[DONE]`.
 - Client disconnection: Verified after 1 and 5 chunks without provider failure logs.
+- Verified repeated mid-stream provider failures increment the
+  circuit-breaker failure count and open the circuit.
+- Verified client disconnection preserves the failure count,
+  releases the half-open probe and permits a replacement probe.

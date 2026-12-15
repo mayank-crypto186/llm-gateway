@@ -87,3 +87,8 @@
 
 - Retry and fallback are unavailable after the first streamed chunk.
 - Manual failure injection was performed using the fake provider rather than live providers.
+
+- Verified repeated mid-stream provider failures increment the
+  circuit-breaker failure count and open the circuit.
+- Verified client disconnection preserves the failure count,
+  releases the half-open probe and permits a replacement probe.
