@@ -15,11 +15,12 @@ import json
 import random
 import threading
 import time
-import uuid
 from dataclasses import asdict, dataclass, field
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+HOLD_RESPONSE_TIMEOUT_SECONDS = 30.0
 
 
 @dataclass
@@ -159,7 +160,17 @@ def create_app() -> FastAPI:
     async def _wait_if_held():
         if state.behavior.hold_response:
             state.request_started.set()
-            await asyncio.to_thread(state.release_request.wait)
+            released = await asyncio.to_thread(
+                state.release_request.wait,
+                HOLD_RESPONSE_TIMEOUT_SECONDS,
+            )
+            if not released:
+                state.behavior.hold_response = False
+                state.release_request.set()
+                raise HTTPException(
+                    status_code=504,
+                    detail="fake provider hold timed out waiting for release",
+                )
 
 
     @app.post("/v1/chat/completions")

@@ -4,7 +4,6 @@ import asyncio
 import time
 
 import fakeredis.aioredis
-import httpx
 import pytest
 
 from app.breaker import BreakerConfig, CircuitBreakers, State
@@ -21,7 +20,6 @@ BODY = {
     "model": "breaker-chain",
     "messages": [{"role": "user", "content": "hello"}],
 }
-STREAM_BODY = {**BODY, "stream": True}
 
 
 @pytest.fixture(scope="module")
@@ -225,9 +223,13 @@ async def test_concurrent_half_open_burst_grants_exactly_one_probe(
             denied = await asyncio.gather(
                 *(client.post(CHAT_URL, json=direct) for _ in range(11))
             )
+        primary.release_held_request()
+        probe_response = await probe_request
     finally:
         primary.release_held_request()
-    probe_response = await probe_request
+        if not probe_request.done():
+            probe_request.cancel()
+        await asyncio.gather(probe_request, return_exceptions=True)
 
     assert started, "half-open provider attempt did not reach the held fake"
     assert probe_response.status_code == 200
@@ -245,14 +247,35 @@ async def test_mid_stream_failure_is_reported_without_switching_provider(
     client, primary, secondary, store
 ):
     primary.set(stream_cut_after=1)
-    response = await client.post(CHAT_URL, json={**BODY, "model": "groq-model", "stream": True})
+    response = await client.post(CHAT_URL, json={**BODY, "stream": True})
 
     assert response.status_code == 200
+    assert response.headers["x-gateway-provider"] == "groq"
     assert "data: [DONE]" not in response.text
     assert '"provider_unreachable"' in response.text
     assert primary.calls == 1
     assert secondary.calls == 0
     assert (await snapshot(store, "groq")).consecutive_failures == 1
+    assert (await snapshot(store, "gemini")).consecutive_failures == 0
+
+
+async def test_gemini_mid_stream_failure_is_counted_without_fallback(
+    client, primary, secondary, store
+):
+    secondary.set(stream_cut_after=1)
+    response = await client.post(
+        CHAT_URL,
+        json={**BODY, "model": "gemini-model", "stream": True},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-gateway-provider"] == "gemini"
+    assert "data: [DONE]" not in response.text
+    assert '"provider_unreachable"' in response.text
+    assert primary.calls == 0
+    assert secondary.calls == 1
+    assert (await snapshot(store, "gemini")).consecutive_failures == 1
+    assert (await snapshot(store, "groq")).consecutive_failures == 0
 
 
 async def test_repeated_stream_failures_open_breaker_then_fallback(
@@ -296,6 +319,7 @@ async def test_redis_outage_is_fail_open_and_fallback_continues(primary, seconda
 
 
 async def test_independent_breakers_share_state_through_redis():
+    """Verify shared state with fakeredis clients, not a real Redis server."""
     server = fakeredis.FakeServer()
     redis_a = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)
     redis_b = fakeredis.aioredis.FakeRedis(server=server, decode_responses=True)

@@ -2,6 +2,7 @@ import time
 
 import httpx
 import pytest
+from tools.fake_provider import main as fake_provider_main
 
 REQ = {"model": "fake-model", "messages": [{"role": "user", "content": "say hello please"}]}
 
@@ -110,6 +111,23 @@ async def test_hang_triggers_client_timeout(fake_provider):
     fake_provider.set(script=["hang"], hang_seconds=1.5)
     with pytest.raises(httpx.ReadTimeout):
         await post(fake_provider, timeout=0.3)
+
+
+async def test_hold_timeout_releases_fake_provider_for_next_request(
+    fake_provider, monkeypatch
+):
+    monkeypatch.setattr(fake_provider_main, "HOLD_RESPONSE_TIMEOUT_SECONDS", 0.01)
+    fake_provider.set(hold_response=True)
+
+    timed_out = await post(fake_provider)
+
+    assert timed_out.status_code == 504
+    state = fake_provider.app.state.fake_provider
+    assert state.behavior.hold_response is False
+    assert state.release_request.is_set()
+
+    subsequent = await post(fake_provider)
+    assert subsequent.status_code == 200
 
 
 async def test_reset_restores_defaults(fake_provider):
