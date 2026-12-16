@@ -66,3 +66,12 @@
 - Confirmed unchanged breaker failure counts.
 - Verified half-open probe release and replacement probe acquisition.
 - Full regression suite: 344 tests passed.
+
+- [ ] Week 3 Day 1 — Person A: Token counting
+  - Provider-reported usage priority
+  - tiktoken estimation and heuristic fallback
+  - Background encoder initialization
+  - Usage source headers and structured logging
+  - 384 regression tests passed
+  - Five live token-count comparisons completed
+  - Streaming usage deferred to Day 3

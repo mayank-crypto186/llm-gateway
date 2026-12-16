@@ -99,3 +99,44 @@
 - Confirmed unchanged breaker failure counts.
 - Verified half-open probe release and replacement probe acquisition.
 - Full regression suite: 344 tests passed.
+
+## Week 3 Day 1 — Token Counting Decisions
+
+- Provider-reported usage is the source of truth because it reflects the provider's accounting.
+- Estimates are used only when provider usage is missing.
+- Usage source is exposed through the `X-Gateway-Usage-Source` header and structured logs to preserve OpenAI response compatibility.
+- The tiktoken encoder loads in a background thread to avoid blocking requests.
+- A UTF-8 character heuristic is used when the encoder is unavailable or still loading.
+- Gemini completion usage includes reported thinking tokens.
+- Streaming usage counting is deferred to Week 3 Day 3.
+
+### Measured Token Estimation Comparison
+
+Model: `gemini-3.6-flash`
+
+Tokenizer: `cl100k_base`
+
+| Prompt type | Provider tokens | Estimated tokens | Error |
+|---|---:|---:|---:|
+| Short English | 14 | 24 | +71.43% |
+| Long English | 40 | 54 | +35.00% |
+| Programming code | 17 | 26 | +52.94% |
+| Hindi | 21 | 62 | +195.24% |
+| Paragraph | 32 | 42 | +31.25% |
+
+- Mean absolute error: 16.8 tokens.
+- Mean absolute percentage error: 77.17%.
+- All five measured prompts were overestimated.
+- Hindi demonstrated the largest estimation difference.
+
+### Observations and Limitations
+
+The results demonstrate that OpenAI's tokenizer and chat-format overhead are not reliable substitutes for Gemini's native token accounting. Estimates must remain explicitly labelled and must not override provider-reported usage.
+
+The sample size is limited to five prompts and does not establish general tokenizer accuracy.
+
+Temporary Gemini high-demand errors, circuit-open responses and timeouts were encountered during manual testing. All five comparisons were subsequently completed successfully.
+
+An initial Hindi request experienced character-encoding corruption in the terminal. Retesting with Python Unicode escapes and HTTPX produced a valid Hindi response.
+
+Non-text content is not included in estimates. Streaming usage is outside the current implementation scope.

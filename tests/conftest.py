@@ -104,7 +104,7 @@ def fake_provider(_fake_provider_server):
 def fast_retries(monkeypatch):
     """Retry without real waiting in every test."""
     monkeypatch.setattr(settings, "retry_base_delay", 0.0)
-    
+
 @pytest.fixture(autouse=True)
 def fresh_breakers(monkeypatch):
     """Every test starts with an isolated breaker store."""
@@ -114,3 +114,8 @@ def fresh_breakers(monkeypatch):
         InMemoryBreakerStore(),
         raising=False,
     )
+
+@pytest.fixture(autouse=True)
+def no_tiktoken_downloads(monkeypatch):
+    """The suite never downloads a tokenizer: the character heuristic is used."""
+    monkeypatch.setattr(settings, "token_encoding", "")

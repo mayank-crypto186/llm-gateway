@@ -1,0 +1,203 @@
+"""Token counting.
+
+Provider-reported usage is always preferred. Estimation only runs when a provider
+reports no usage at all, so the normal path costs nothing.
+
+Estimates use tiktoken (OpenAI's tokenizer), which is an approximation for other
+providers' models, so estimated numbers are labelled source="estimated". The
+tiktoken vocabulary is downloaded on first use and the download has no timeout, so
+it is loaded in a background thread at startup. Until it is ready (or if it
+fails), a character heuristic is used. A request never waits for it.
+"""
+
+import logging
+import math
+import threading
+from dataclasses import dataclass
+from typing import Literal
+
+from app.config import settings
+from app.schemas import ChatCompletionResponse, Usage
+
+logger = logging.getLogger("gateway.usage")
+
+# OpenAI chat-format overhead (from OpenAI's token-counting guidance):
+# every message costs a few tokens beyond its text, and the reply is primed.
+TOKENS_PER_MESSAGE = 3
+TOKENS_PER_NAME = 1
+REPLY_PRIMING_TOKENS = 3
+
+
+# ---------- the encoder (loaded in the background) ----------
+_encoder = None
+_state = "unloaded"  # unloaded | loading | ready | failed
+_lock = threading.Lock()
+
+
+def _get_encoder():
+    """The loaded tiktoken encoder, or None (not loaded yet, disabled or unavailable)."""
+    return _encoder
+
+
+def _load(name: str) -> None:
+    global _encoder, _state
+    try:
+        import tiktoken
+
+        encoder = tiktoken.get_encoding(name)
+    except Exception as exc:  # unknown name, no network, tiktoken not installed
+        with _lock:
+            _state = "failed"
+        logger.warning(
+            "token counting: tiktoken encoding %r unavailable (%s); using the character heuristic",
+            name,
+            type(exc).__name__,
+        )
+        return
+    with _lock:
+        _encoder = encoder
+        _state = "ready"
+    logger.info("token counting: tiktoken encoding %r ready", name)
+
+
+def start_encoder_loading() -> None:
+    """Begin loading the encoder in a background thread. Never blocks."""
+    global _state
+    name = settings.token_encoding
+    if not name:
+        logger.info("token counting: tiktoken disabled; using the character heuristic")
+        return
+    with _lock:
+        if _state in ("loading", "ready"):
+            return
+        _state = "loading"
+    threading.Thread(target=_load, args=(name,), name="tiktoken-loader", daemon=True).start()
+
+
+def encoder_status() -> str:
+    """disabled | unloaded | loading | ready | failed"""
+    return "disabled" if not settings.token_encoding else _state
+
+
+def _reset_for_tests() -> None:
+    global _encoder, _state
+    with _lock:
+        _encoder = None
+        _state = "unloaded"
+
+
+# ---------- counting ----------
+def heuristic_token_count(text: str) -> int:
+    """Rough estimate: about 4 UTF-8 bytes per token."""
+    if not text:
+        return 0
+    return math.ceil(len(text.encode("utf-8")) / 4)
+
+
+def count_text_tokens(text: str | None) -> int:
+    if not text:
+        return 0
+    encoder = _get_encoder()
+    if encoder is not None:
+        try:
+            # disallowed_special=() so text that happens to contain a special
+            # token string (like "<|endoftext|>") is counted instead of raising.
+            return len(encoder.encode(text, disallowed_special=()))
+        except Exception:
+            pass  # fall through to the heuristic
+    return heuristic_token_count(text)
+
+
+def _field(message, key: str):
+    if isinstance(message, dict):
+        return message.get(key)
+    return getattr(message, key, None)
+
+
+def _content_text(content) -> str:
+    """Text of a message's content: a string, or the text parts of a list."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        ]
+        return "\n".join(texts)  # non-text parts (images) can't be estimated
+    return ""
+
+
+def estimate_prompt_tokens(messages) -> int:
+    """Estimate the tokens a chat prompt uses, including the chat-format overhead."""
+    total = 0
+    for message in messages:
+        total += TOKENS_PER_MESSAGE
+        total += count_text_tokens(_field(message, "role"))
+        total += count_text_tokens(_content_text(_field(message, "content")))
+        name = _field(message, "name")
+        if name:
+            total += count_text_tokens(name) + TOKENS_PER_NAME
+    return total + REPLY_PRIMING_TOKENS
+
+
+# ---------- usage ----------
+@dataclass(frozen=True)
+class TokenUsage:
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    source: Literal["provider", "estimated"]
+
+    def to_usage(self) -> Usage:
+        return Usage(
+            prompt_tokens=self.prompt_tokens,
+            completion_tokens=self.completion_tokens,
+            total_tokens=self.total_tokens,
+        )
+
+
+def provider_usage_reported(usage: Usage | None) -> bool:
+    """A provider that reports nothing leaves every count at zero."""
+    return usage is not None and (
+        usage.prompt_tokens > 0 or usage.completion_tokens > 0 or usage.total_tokens > 0
+    )
+
+
+def completion_text(response: ChatCompletionResponse) -> str:
+    return "".join((choice.message.content or "") for choice in response.choices)
+
+
+def resolve_usage(provider_usage: Usage | None, messages, completion: str) -> TokenUsage:
+    """Provider-reported usage if there is any, otherwise an estimate."""
+    if provider_usage_reported(provider_usage):
+        prompt = provider_usage.prompt_tokens
+        completion_tokens = provider_usage.completion_tokens
+        total = provider_usage.total_tokens or (prompt + completion_tokens)
+        return TokenUsage(prompt, completion_tokens, total, "provider")
+    prompt = estimate_prompt_tokens(messages)
+    completion_tokens = count_text_tokens(completion)
+    return TokenUsage(prompt, completion_tokens, prompt + completion_tokens, "estimated")
+
+
+def apply_usage(
+    messages, response: ChatCompletionResponse, provider: str, model: str
+) -> TokenUsage:
+    """Settle a response's usage (filling in an estimate if the provider sent none),
+    log it, and return it. Usage never contains message content."""
+    usage = resolve_usage(response.usage, messages, completion_text(response))
+    response.usage = usage.to_usage()
+    logger.info(
+        "usage provider=%s model=%s prompt=%d completion=%d total=%d source=%s",
+        provider,
+        model,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        usage.source,
+    )
+    return usage

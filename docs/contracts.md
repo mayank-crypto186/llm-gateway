@@ -309,3 +309,22 @@ policy (`ProviderError.counts_against_provider`): provider-side failures count
 against the provider, client or neutral errors do not. A client disconnect releases a
 half-open probe without a verdict. Retries and fallback still apply only before the
 first chunk.
+
+### Measured Token Estimation Comparison
+
+Model: `gemini-3.6-flash`
+
+Tokenizer: `cl100k_base`
+
+| Prompt type      | Provider tokens | Estimated tokens |    Error |
+| ---------------- | --------------: | ---------------: | -------: |
+| Short English    |              14 |               24 |  +71.43% |
+| Long English     |              40 |               54 |  +35.00% |
+| Programming code |              17 |               26 |  +52.94% |
+| Hindi            |              21 |               62 | +195.24% |
+| Paragraph        |              32 |               42 |  +31.25% |
+
+- Mean absolute error: 16.8 tokens.
+- Mean absolute percentage error: 77.17%.
+- All five measured prompts were overestimated.
+- Hindi demonstrated the largest estimation difference.
