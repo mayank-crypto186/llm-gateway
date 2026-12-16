@@ -187,17 +187,20 @@ def resolve_usage(provider_usage: Usage | None, messages, completion: str) -> To
 def apply_usage(
     messages, response: ChatCompletionResponse, provider: str, model: str
 ) -> TokenUsage:
-    """Settle a response's usage (filling in an estimate if the provider sent none),
-    log it, and return it. Usage never contains message content."""
+    """Settle response usage and log structured token counts."""
     usage = resolve_usage(response.usage, messages, completion_text(response))
     response.usage = usage.to_usage()
+
     logger.info(
-        "usage provider=%s model=%s prompt=%d completion=%d total=%d source=%s",
-        provider,
-        model,
-        usage.prompt_tokens,
-        usage.completion_tokens,
-        usage.total_tokens,
-        usage.source,
+        "usage",
+        extra={
+            "provider": provider,
+            "model": model,
+            "prompt_tokens": usage.prompt_tokens,
+            "completion_tokens": usage.completion_tokens,
+            "total_tokens": usage.total_tokens,
+            "source": usage.source,
+        },
     )
+
     return usage

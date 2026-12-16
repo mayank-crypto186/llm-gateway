@@ -170,32 +170,93 @@ def test_to_usage_round_trips():
 # ---------- apply_usage: fills, keeps and logs ----------
 def test_apply_usage_fills_in_an_estimate_when_the_provider_sent_none(caplog):
     caplog.set_level(logging.INFO, logger="gateway.usage")
+
     r = response("Hello there friend")
-    usage = tokens.apply_usage([ChatMessage(role="user", content="hi")], r, "gemini", "gem-x")
-    # heuristic: role 1 + content 1 + overhead 3 + priming 3 = 8; completion 18 bytes -> 5
-    assert (r.usage.prompt_tokens, r.usage.completion_tokens, r.usage.total_tokens) == (8, 5, 13)
-    assert usage.source == "estimated"
-    assert any(
-        "usage provider=gemini model=gem-x prompt=8 completion=5 total=13 source=estimated" in m
-        for m in caplog.messages
+    usage = tokens.apply_usage(
+        [ChatMessage(role="user", content="hi")],
+        r,
+        "gemini",
+        "gem-x",
     )
 
+    assert (
+        r.usage.prompt_tokens,
+        r.usage.completion_tokens,
+        r.usage.total_tokens,
+    ) == (8, 5, 13)
+
+    assert usage.source == "estimated"
+
+    record = next(
+        r for r in caplog.records
+        if r.name == "gateway.usage" and r.getMessage() == "usage"
+    )
+
+    assert record.provider == "gemini"
+    assert record.model == "gem-x"
+    assert record.prompt_tokens == 8
+    assert record.completion_tokens == 5
+    assert record.total_tokens == 13
+    assert record.source == "estimated"
 
 def test_apply_usage_keeps_provider_numbers(caplog):
     caplog.set_level(logging.INFO, logger="gateway.usage")
-    r = response("hi", Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7))
-    usage = tokens.apply_usage([ChatMessage(role="user", content="hi")], r, "groq", "llama-x")
-    assert (r.usage.prompt_tokens, r.usage.completion_tokens, r.usage.total_tokens) == (5, 2, 7)
-    assert usage.source == "provider"
-    assert any("source=provider" in m for m in caplog.messages)
 
+    r = response(
+        "hi",
+        Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+    )
+
+    usage = tokens.apply_usage(
+        [ChatMessage(role="user", content="hi")],
+        r,
+        "groq",
+        "llama-x",
+    )
+
+    assert (
+        r.usage.prompt_tokens,
+        r.usage.completion_tokens,
+        r.usage.total_tokens,
+    ) == (5, 2, 7)
+
+    assert usage.source == "provider"
+
+    record = next(
+        r for r in caplog.records
+        if r.name == "gateway.usage" and r.getMessage() == "usage"
+    )
+
+    assert record.provider == "groq"
+    assert record.model == "llama-x"
+    assert record.prompt_tokens == 5
+    assert record.completion_tokens == 2
+    assert record.total_tokens == 7
+    assert record.source == "provider"
 
 def test_usage_log_never_contains_message_content(caplog):
     caplog.set_level(logging.INFO, logger="gateway.usage")
-    r = response("the secret answer")
-    tokens.apply_usage([ChatMessage(role="user", content="my secret prompt")], r, "p", "m")
-    assert not any("secret" in m for m in caplog.messages)
 
+    r = response("the secret answer")
+
+    tokens.apply_usage(
+        [ChatMessage(role="user", content="my secret prompt")],
+        r,
+        "p",
+        "m",
+    )
+
+    records = [
+        record for record in caplog.records
+        if record.name == "gateway.usage"
+        and record.getMessage() == "usage"
+    ]
+
+    assert records
+
+    for record in records:
+        assert "my secret prompt" not in str(record.__dict__)
+        assert "the secret answer" not in str(record.__dict__)
 
 # ---------- the background encoder loader ----------
 def test_loader_success_makes_the_encoder_available(monkeypatch):

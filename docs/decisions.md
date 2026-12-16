@@ -102,13 +102,54 @@
 
 ## Week 3 Day 1 — Token Counting Decisions
 
-- Provider-reported usage is the source of truth because it reflects the provider's accounting.
-- Estimates are used only when provider usage is missing.
-- Usage source is exposed through the `X-Gateway-Usage-Source` header and structured logs to preserve OpenAI response compatibility.
-- The tiktoken encoder loads in a background thread to avoid blocking requests.
-- A UTF-8 character heuristic is used when the encoder is unavailable or still loading.
-- Gemini completion usage includes reported thinking tokens.
-- Streaming usage counting is deferred to Week 3 Day 3.
+### Design Decisions
+
+| Decision | Rationale |
+|---|---|
+| Provider-reported usage priority | Reflects the provider's native token accounting. |
+| tiktoken estimation fallback | Provides approximate token counts when provider usage is missing. |
+| UTF-8 byte-based heuristic | Ensures estimation remains available when tiktoken is unavailable or still loading. |
+| Background encoder initialization | Prevents tokenizer initialization from blocking requests. |
+| Usage source response header | Preserves OpenAI response compatibility while distinguishing provider-reported and estimated usage. |
+| Structured usage logging through `extra` | Enables easier querying, filtering, aggregation and observability. |
+| Numerical token-count fields | Supports direct aggregation without parsing formatted log messages. |
+| Logging privacy | Prevents prompt and completion content from appearing in usage logs. |
+| Gemini thinking token inclusion | Preserves provider-reported output token accounting. |
+| Deferred streaming usage | Streaming token accounting is scheduled for Week 3 Day 3. |
+
+### Structured Usage Logging
+
+Following peer review, usage logging is changed from formatted strings to structured fields using Python logging's `extra` parameter.
+
+The `gateway.usage` logger emits an event with the message `usage` and the following fields:
+
+| Field | Type | Description |
+|---|---|---|
+| `provider` | String | Provider that served the request. |
+| `model` | String | Model that generated the response. |
+| `prompt_tokens` | Integer | Input token count. |
+| `completion_tokens` | Integer | Output token count. |
+| `total_tokens` | Integer | Total token usage. |
+| `source` | String | Either `provider` or `estimated`. |
+
+Expected structured JSON output:
+
+```json
+{
+    "logger": "gateway.usage",
+    "msg": "usage",
+    "provider": "gemini",
+    "model": "gemini-3.6-flash",
+    "prompt_tokens": 14,
+    "completion_tokens": 322,
+    "total_tokens": 336,
+    "source": "provider"
+}
+```
+
+This improvement supports future usage analytics, cost monitoring and observability without changing token-counting logic or API response compatibility.
+
+Prompt and completion content must never appear in usage logs.
 
 ### Measured Token Estimation Comparison
 
@@ -123,11 +164,39 @@ Tokenizer: `cl100k_base`
 | Programming code | 17 | 26 | +52.94% |
 | Hindi | 21 | 62 | +195.24% |
 | Paragraph | 32 | 42 | +31.25% |
+| **Total** | **124** | **208** | **+67.74%** |
 
 - Mean absolute error: 16.8 tokens.
 - Mean absolute percentage error: 77.17%.
 - All five measured prompts were overestimated.
 - Hindi demonstrated the largest estimation difference.
+
+### Post-Review Validation
+
+- Full regression suite: 384 passed, 0 failed.
+- Execution time: 179.58 seconds.
+- 3 existing dependency deprecation warnings.
+- Docker build and application startup verified.
+- Structured JSON usage logging verified using the fake Groq provider.
+- All six structured usage fields were present.
+- API response and logged token counts matched exactly:
+  prompt=5, completion=5, total=10.
+- Request ID correlation verified.
+- Existing JSON formatter required no modifications.
+- Live Gemini verification was blocked by upstream timeouts,
+  HTTP 503 and HTTP 429 responses.
+- Circuit breaker opening, half-open probing and reopening
+  behaved as expected.
+
+### Peer Review Improvements
+
+- Replaced formatted usage log messages with structured logging fields.
+- Preserved numerical token counts for direct querying and aggregation.
+- Updated the logging contract to document the structured fields.
+- Logging assertions and privacy tests must validate structured log attributes.
+- No changes to token estimation, provider usage priority or API response schemas.
+
+Post-review regression testing and Docker JSON log verification are pending.
 
 ### Observations and Limitations
 
@@ -135,8 +204,15 @@ The results demonstrate that OpenAI's tokenizer and chat-format overhead are not
 
 The sample size is limited to five prompts and does not establish general tokenizer accuracy.
 
-Temporary Gemini high-demand errors, circuit-open responses and timeouts were encountered during manual testing. All five comparisons were subsequently completed successfully.
+Temporary Gemini high-demand errors (502), circuit-open responses (503) and provider timeouts (504) were encountered during manual testing. All five comparisons were subsequently completed successfully.
 
 An initial Hindi request experienced character-encoding corruption in the terminal. Retesting with Python Unicode escapes and HTTPX produced a valid Hindi response.
 
 Non-text content is not included in estimates. Streaming usage is outside the current implementation scope.
+
+Structured JSON output depends on the logging formatter correctly serializing the extra fields.
+
+### Next Steps
+
+- Week 3 Day 2: Model pricing table and per-request cost calculation.
+- Week 3 Day 3: Streaming token accounting and usage logging integration.
