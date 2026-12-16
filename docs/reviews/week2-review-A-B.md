@@ -2,7 +2,7 @@
 
 - Reviewer: Person A
 - Reviewed on: 2026-12-16
-- Commit: TODO (git rev-parse --short HEAD)
+- Commit: daa6b03
 - Scope: fake provider, retry tests, health tracker and status/readiness, Redis breaker store and its tests, docs.
 
 ## Summary
@@ -13,7 +13,7 @@ The reliability modules passed independent functional validation, with 138 focus
 
 | Check | Result |
 |---|---|
-| pytest -q on main | 357 passed, 3 dependency deprecation warnings in 99.31s on the Day 6 review branch; main itself not separately verified |
+| Full regression suite (Day 6 review branch) | 357 passed, 3 dependency deprecation warnings in 99.31s on the Day 6 review branch; main itself not separately verified |
 | Focused reliability tests | 138 passed in 141.96s |
 | Smoke tests | 5 passed |
 | Clean clone following the README | Not checked |
@@ -80,4 +80,4 @@ Previous PR #25 review concerns about fallback route selection, Gemini streaming
 
 ## Release recommendation
 
-No blocker identified in the verified reliability paths. Complete the pending commit identification, clean-clone README check, main-branch verification and pyflakes check before final joint release approval. Manual provider tests used fake upstreams, not live Groq/Gemini availability tests.
+No blocker identified in the verified reliability paths. Complete the pending clean-clone README check, main-branch verification and pyflakes check before final joint release approval. Manual provider tests used fake upstreams, not live Groq/Gemini availability tests.
