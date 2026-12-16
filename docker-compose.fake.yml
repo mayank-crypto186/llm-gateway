@@ -2,6 +2,10 @@ services:
   app:
     environment:
       GROQ_BASE_URL: http://fake-provider:9000/v1
+      GEMINI_BASE_URL: http://fake-provider:9000/v1beta
+      GROQ_API_KEY: fake-groq-only
+      GEMINI_API_KEY: fake-gemini-only
+      NO_PROXY: fake-provider,localhost,127.0.0.1
     depends_on:
       fake-provider:
         condition: service_healthy
@@ -10,7 +14,7 @@ services:
     build: ./tools/fake_provider
     container_name: gateway-fake-provider
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
     healthcheck:
       test:
         - CMD

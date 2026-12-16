@@ -49,7 +49,7 @@ def test_access_log_has_request_id_and_status(client, auth_headers, caplog):
 
 def test_json_formatter_output_is_valid_json_with_extras():
     stream = io.StringIO()
-    logger = setup_logging(stream=stream)
+    setup_logging(stream=stream)
     # setup_logging only adds one handler per process; use a fresh logger for isolation
     test_logger = logging.getLogger("gateway.test")
     handler = logging.StreamHandler(stream)

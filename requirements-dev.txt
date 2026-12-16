@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest==8.*
+pytest-asyncio==0.24.*
+respx==0.21.*
+fakeredis[lua]==2.*
+pyflakes==3.4.0
