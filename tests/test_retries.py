@@ -1,6 +1,5 @@
 
 """Acceptance tests and unit tests for gateway retry behavior."""
-from app import main as gateway_main
 import logging
 import time
 
