@@ -2,7 +2,8 @@
 
 from fastapi import APIRouter, Depends, Request
 
-from app.auth import ApiKey, require_api_key
+from app.auth import ApiKey
+from app.ratelimit_deps import require_rate_limited_key
 
 router = APIRouter()
 
@@ -10,7 +11,7 @@ router = APIRouter()
 @router.get("/v1/models")
 async def list_models(
     request: Request,
-    _: ApiKey = Depends(require_api_key),
+    _: ApiKey = Depends(require_rate_limited_key),
 ):
     model_router = request.app.state.router
 

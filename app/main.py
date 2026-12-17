@@ -1,6 +1,7 @@
 
+import logging
 import math
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from redis.asyncio import Redis
 from app.config import settings
@@ -13,6 +14,8 @@ from app.auth import ApiKey, require_api_key
 from app.streaming import stream_response
 from app.logging_setup import setup_logging
 from app.middleware import RequestIDMiddleware
+from app.ratelimit import FailOpenRateLimiter, TokenBucketLimiter
+from app.ratelimit_middleware import RateLimitHeadersMiddleware
 from app.db import lifespan as db_lifespan
 from app.errors import register_error_handlers
 from app.providers.base import ProviderError
@@ -29,8 +32,8 @@ from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with db_lifespan(app):
-        redis = None
+    async with db_lifespan(app), AsyncExitStack() as cleanup:
+        app.state.rate_limiter = None
 
         if settings.redis_url:
             redis = Redis.from_url(
@@ -40,31 +43,32 @@ async def lifespan(app: FastAPI):
                 socket_timeout=0.5,
                 health_check_interval=30,
             )
+            cleanup.push_async_callback(redis.aclose)
             app.state.redis = redis
 
-            if hasattr(redis, "register_script"):
+            if callable(getattr(redis, "register_script", None)):
                 app.state.breaker_store = FailOpenBreakerStore(
                     RedisBreakerStore(redis)
+                )
+                app.state.rate_limiter = FailOpenRateLimiter(TokenBucketLimiter(redis))
+                cleanup.callback(setattr, app.state, "rate_limiter", None)
+            else:
+                logging.getLogger("gateway.ratelimit").warning(
+                    "Redis client lacks register_script support. Rate limiting is disabled."
                 )
         elif settings.breaker_enabled:
             # Keep one process-local breaker store shared by both request paths.
             app.state.breaker_store = InMemoryBreakerStore()
 
-        app.state.providers = {
-            "groq": GroqProvider(),
-            "gemini": GeminiProvider(),
-        }
+        groq = GroqProvider()
+        cleanup.push_async_callback(groq.aclose)
+        gemini = GeminiProvider()
+        cleanup.push_async_callback(gemini.aclose)
+        app.state.providers = {"groq": groq, "gemini": gemini}
 
         app.state.router = load_router(set(app.state.providers))
 
-        try:
-            yield
-        finally:
-            for provider in app.state.providers.values():
-                await provider.aclose()
-
-            if redis is not None:
-                await redis.aclose()
+        yield
 
 
 app = FastAPI(
@@ -76,6 +80,7 @@ app = FastAPI(
 app.state.health = HealthTracker()
 
 setup_logging()
+app.add_middleware(RateLimitHeadersMiddleware)
 app.add_middleware(RequestIDMiddleware)
 
 register_error_handlers(app)
