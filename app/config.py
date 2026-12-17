@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     # (a character heuristic is used instead).
     token_encoding: str = "cl100k_base"
 
+    # Path to the price table YAML. Empty means app/model_prices.yaml.
+    prices_path: str = ""
+
     # Ignore extra variables from .env
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

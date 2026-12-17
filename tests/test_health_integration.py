@@ -1,7 +1,7 @@
 
 import json
 from contextlib import asynccontextmanager
-
+from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
@@ -346,7 +346,10 @@ async def test_lifespan_initializes_and_closes_redis(monkeypatch):
     monkeypatch.setattr(main, "Redis", FakeRedis)
     monkeypatch.setattr(main, "GroqProvider", FakeProvider)
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
-    monkeypatch.setattr(main, "load_router", lambda providers: object())
+    monkeypatch.setattr(
+    main,
+    "load_router",
+    lambda providers: SimpleNamespace(models={}, groups={}),)
     monkeypatch.setattr(settings, "redis_url", "redis://localhost:6379/0")
 
     test_app = FastAPI()
@@ -374,7 +377,10 @@ async def test_lifespan_skips_redis_when_not_configured(monkeypatch):
     monkeypatch.setattr(main, "db_lifespan", fake_db_lifespan)
     monkeypatch.setattr(main, "GroqProvider", FakeProvider)
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
-    monkeypatch.setattr(main, "load_router", lambda providers: object())
+    monkeypatch.setattr(
+    main,
+    "load_router",
+    lambda providers: SimpleNamespace(models={}, groups={}),)
     monkeypatch.setattr(settings, "redis_url", "")
     monkeypatch.setattr(settings, "breaker_enabled", True)
 

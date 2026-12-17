@@ -14,6 +14,7 @@ from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.router import build_router
 from app.breaker import BreakerConfig, InMemoryBreakerStore, State
+from app.pricing import build_prices
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -30,6 +31,25 @@ E2E_ROUTES = {
             {"provider": "groq", "model": "llama-e2e"},
         ]
     },
+}
+
+E2E_PRICES = {
+    "models": {
+        "gemini-e2e": {
+            "provider": "gemini",
+            "input": 1.0,
+            "output": 4.0,
+            "as_of": "2026-12-01",
+            "source": "https://example.com/pricing",
+        },
+        "llama-e2e": {
+            "provider": "groq",
+            "input": 0.5,
+            "output": 1.0,
+            "as_of": "2026-12-01",
+            "source": "https://example.com/pricing",
+        },
+    }
 }
 
 # ---------- app/client setup ----------
@@ -53,7 +73,7 @@ async def make_client(authenticated: bool):
     }
 
     app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
-
+    app.state.prices = build_prices(E2E_PRICES, {"groq", "gemini"})
     app.state.breaker_store = InMemoryBreakerStore()
 
     if authenticated:
@@ -871,3 +891,66 @@ async def test_missing_provider_usage_is_estimated_and_labelled(client):
         "total_tokens": 13,
     }
     assert resp.headers["x-gateway-usage-source"] == "estimated"
+
+# ---------- cost ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_priced_response_carries_the_cost(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    # usage is 5 prompt + 2 completion tokens: 5 * 1.0 / 1e6 + 2 * 4.0 / 1e6
+    assert resp.headers["x-gateway-cost-usd"] == "0.0000130000"
+    assert resp.headers["x-gateway-usage-source"] == "provider"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_cost_uses_the_price_of_the_target_that_answered(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "e2e-chain", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "groq"
+    # usage is 4 prompt + 3 completion tokens at groq's price: 4 * 0.5 / 1e6 + 3 * 1.0 / 1e6
+    assert resp.headers["x-gateway-cost-usd"] == "0.0000050000"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_model_without_a_price_has_no_cost_header(client):
+    app.state.prices = build_prices(
+        {"models": {"gemini-e2e": E2E_PRICES["models"]["gemini-e2e"]}}, {"groq", "gemini"}
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "llama-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert "x-gateway-cost-usd" not in resp.headers  # unknown price: no cost, not "0"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_requests_still_work_without_a_price_table(client):
+    app.state.prices = None
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert "x-gateway-cost-usd" not in resp.headers

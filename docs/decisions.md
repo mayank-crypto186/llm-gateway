@@ -216,3 +216,107 @@ Structured JSON output depends on the logging formatter correctly serializing th
 
 - Week 3 Day 2: Model pricing table and per-request cost calculation.
 - Week 3 Day 3: Streaming token accounting and usage logging integration.
+
+## Week 3 Day 2 — Model Pricing and Cost Calculation
+
+### Implementation decisions
+
+- Maintain model prices in a separate YAML configuration.
+- Use settled token usage for cost calculation.
+- Calculate cost using the actual serving model after fallback.
+- Return calculated cost through the X-Gateway-Cost-USD header.
+- Log input, output and total costs with request ID correlation.
+- Validate pricing configuration during application startup.
+
+### Pricing configuration
+
+Prices configured as of 2026-12-17, in USD per million tokens:
+
+| Model | Provider | Input | Output |
+|---|---|---:|---:|
+| gemini-3.6-flash | Gemini | 0.75 | 3.75 |
+| gemini-3.8-flash | Gemini | 0.75 | 3.75 |
+| openai/gpt-oss-20b | Groq | 0.17 | 0.36 |
+
+Pricing references:
+
+- https://aistudio.google.com/docs/pricing
+- https://console.groq.com/docs/model/openai/gpt-oss-20b
+
+### Pricing assumptions
+
+- Standard paid-tier text pricing is used.
+- Gemini output pricing includes thinking tokens.
+- Free-tier, batch, flex, priority, caching, storage and grounding
+  charges are excluded.
+- Gemini prices are scheduled to increase on 2027-01-01
+  to $1.50 input and $7.50 output per million tokens.
+- Update the pricing configuration when the new rates take effect.
+
+### Model routing changes
+
+- Replaced gemini-3.7-flash with gemini-3.8-flash.
+- Replaced llama-3.1-8b-instant with openai/gpt-oss-20b.
+- Updated README model examples.
+- Ensured every routed model has a complete pricing entry.
+
+Updated default routing chain:
+
+gemini-3.6-flash -> gemini-3.8-flash -> openai/gpt-oss-20b
+
+These changes affect the publicly exposed model IDs.
+
+### Validation results
+
+- Full regression suite: 513 passed, 0 failures,
+  3 existing deprecation warnings in 98.83 seconds.
+- Python compilation and Pyflakes checks passed.
+- Git whitespace validation passed.
+- Docker build, startup, health and readiness checks passed.
+- Model listing verified.
+- Updated Redis lifespan test mocks for pricing integration.
+
+### Manual cost verification
+
+Docker fake-provider testing used 5 prompt tokens and
+5 completion tokens for each successful response.
+
+| Scenario | Expected cost | Reported cost |
+|---|---:|---:|
+| Direct Gemini | 0.0000225000 | 0.0000225000 |
+| Direct Groq | 0.0000026500 | 0.0000026500 |
+| Healthy default route | 0.0000225000 | 0.0000225000 |
+| Default fallback to Groq | 0.0000026500 | 0.0000026500 |
+
+All four scenarios matched the expected cost exactly.
+
+### Fallback verification
+
+- Simulated five consecutive upstream HTTP 500 failures.
+- Gemini 3.6 Flash failed three attempts.
+- Gemini 3.8 Flash failed two attempts.
+- Gemini circuit breaker opened at the configured threshold.
+- Further Gemini attempts were rejected by the breaker.
+- Groq returned HTTP 200 with two recorded fallbacks.
+- Six actual upstream calls were recorded:
+  five failures and one success.
+- Cost was calculated using the successful Groq model.
+- Response headers, usage logs and cost logs shared
+  the same request ID.
+
+### Limitations
+
+- Live Gemini verification was blocked by provider timeouts.
+- Live Groq verification was blocked by a missing API key.
+- Manual cost verification was completed using fake providers.
+- Live compatibility of the updated model IDs remains unverified.
+- Calculated costs represent configured token-based estimates,
+  not independently verified provider invoices.
+- Streaming cost accounting is deferred to Day 3.
+
+### Environment restoration
+
+- Fake-provider controls were reset.
+- Fake-provider container was stopped.
+- Normal gateway configuration was restored.
+- Health and readiness checks passed after restoration.

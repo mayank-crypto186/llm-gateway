@@ -113,7 +113,7 @@ curl http://localhost:8000/v1/models \
 
 ### Chat Completion
 
-This live example uses `llama-3.1-8b-instant` and requires a Groq API key.
+This live example uses `openai/gpt-oss-20b` and requires a Groq API key.
 If you only have a Gemini key, choose a Gemini model or a route configured for Gemini
 in [the routing table](app/model_routes.yaml).
 
@@ -122,7 +122,7 @@ curl -X POST http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer YOUR_GATEWAY_API_KEY" \
   -d '{
-    "model": "llama-3.1-8b-instant",
+    "model": "openai/gpt-oss-20b",
     "messages": [
       {"role": "user", "content": "Say hello in one sentence."}
     ]
@@ -135,7 +135,7 @@ Example response shape (illustrative; actual output depends on the provider):
 {
   "id": "chatcmpl-example",
   "object": "chat.completion",
-  "model": "llama-3.1-8b-instant",
+  "model": "openai/gpt-oss-20b",
   "choices": [
     {
       "index": 0,

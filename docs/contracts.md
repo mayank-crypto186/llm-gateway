@@ -404,3 +404,44 @@ Tokenizer: `cl100k_base`
 - Mean absolute percentage error: 77.17%.
 - All five measured prompts were overestimated.
 - Hindi demonstrated the largest estimation difference.
+
+## Cost calculation
+
+- Model prices are maintained in `app/model_prices.yaml`.
+- Prices are expressed in USD per million tokens.
+- Cost is calculated using the settled prompt and completion token counts.
+- Provider-reported usage takes priority over estimated usage.
+
+### Cost formula
+
+Total cost (USD) =
+(prompt_tokens * input_price + completion_tokens * output_price) / 1,000,000
+
+### Response header
+
+Successful non-streaming responses include `X-Gateway-Cost-USD`
+when a cost can be calculated.
+
+Example: `X-Gateway-Cost-USD: 0.0000026500`
+
+### Fallback behaviour
+
+Cost is calculated using the actual serving provider and model,
+not the originally requested model.
+
+### Cost logging
+
+Cost logs include:
+
+- Provider
+- Model
+- Total cost in USD
+- Input cost in USD
+- Output cost in USD
+- Usage source
+- Request ID
+
+Cost logs can be correlated with usage and access logs through
+the request ID.
+
+Streaming cost accounting is deferred to Week 3 Day 3.

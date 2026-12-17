@@ -1,0 +1,30 @@
+# Price per model, in USD per 1,000,000 tokens.
+# input = prompt tokens
+# output = completion tokens (including Gemini thinking tokens)
+#
+# Prices are standard paid-tier list prices.
+# null means price unknown.
+
+currency: USD
+
+models:
+  gemini-3.6-flash:
+    provider: gemini
+    input: 0.75
+    output: 3.75
+    as_of: "2026-12-17"
+    source: "https://aistudio.google.com/docs/pricing"
+
+  gemini-3.8-flash:
+    provider: gemini
+    input: 0.75
+    output: 3.75
+    as_of: "2026-12-17"
+    source: "https://aistudio.google.com/docs/pricing"
+
+  openai/gpt-oss-20b:
+    provider: groq
+    input: 0.17
+    output: 0.36
+    as_of: "2026-12-17"
+    source: "https://console.groq.com/docs/model/openai/gpt-oss-20b"

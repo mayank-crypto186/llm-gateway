@@ -21,6 +21,7 @@ from app.providers.groq import GroqProvider
 from app.resilience import call_with_fallback
 from app.router import load_router
 from app.tokens import apply_usage, start_encoder_loading
+from app.pricing import calculate_cost, format_usd, load_prices, log_unpriced
 from app.routes_models import router as models_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
@@ -58,6 +59,8 @@ async def lifespan(app: FastAPI):
 
         app.state.router = load_router(set(app.state.providers))
         start_encoder_loading()
+        app.state.prices = load_prices(set(app.state.providers))
+        log_unpriced(app.state.prices, app.state.router)
 
         try:
             yield
@@ -150,4 +153,9 @@ async def chat_completions(
     response.headers["X-Gateway-Fallbacks"] = str(fallbacks)
     usage = apply_usage(req.messages, result, target.provider, target.model)
     response.headers["X-Gateway-Usage-Source"] = usage.source
+    prices = getattr(request.app.state, "prices", None)
+    if prices is not None:
+        cost = calculate_cost(prices, target.provider, target.model, usage)
+        if cost.priced:
+            response.headers["X-Gateway-Cost-USD"] = format_usd(cost.amount)
     return result

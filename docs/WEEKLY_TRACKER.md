@@ -84,3 +84,33 @@
   - All six usage fields and request ID correlation verified
   - Peer review implementation feedback addressed
   - Streaming usage deferred to Day 3
+
+## Week 3 — Day 2: Person A
+
+**Status:** Implementation and testing completed; PR pending
+
+- [x] Week 3 Day 2 — Person A: Cost calculation
+  - Model pricing YAML configuration
+  - Input and output token-based cost calculation
+  - Pricing configuration validation
+  - Cost response header
+  - Cost logging and request ID correlation
+  - Actual serving model-based fallback cost calculation
+  - Model routing and README updates
+  - Pricing unit and end-to-end tests
+  - Redis lifespan test compatibility
+  - 513 regression tests passed, 0 failures
+  - Compilation, linting and whitespace checks passed
+  - Docker startup and readiness verified
+  - Fake Gemini and Groq cost verification completed
+  - Default route cost verification completed
+  - Cross-provider fallback cost verification completed
+  - Normal Docker configuration restored
+
+### Pending
+
+- [ ] Live provider cost verification
+  - Gemini: provider timeout
+  - Groq: missing API key
+- [ ] Pull request and peer review
+- [ ] Streaming cost accounting (Day 3)
