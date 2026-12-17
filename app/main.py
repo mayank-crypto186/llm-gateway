@@ -20,6 +20,7 @@ from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.resilience import call_with_fallback
 from app.router import load_router
+from app.tokens import apply_usage, start_encoder_loading
 from app.routes_models import router as models_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 
@@ -56,6 +57,7 @@ async def lifespan(app: FastAPI):
         }
 
         app.state.router = load_router(set(app.state.providers))
+        start_encoder_loading()
 
         try:
             yield
@@ -146,5 +148,6 @@ async def chat_completions(
     response.headers["X-Gateway-Provider"] = target.provider
     response.headers["X-Gateway-Model"] = target.model
     response.headers["X-Gateway-Fallbacks"] = str(fallbacks)
-
+    usage = apply_usage(req.messages, result, target.provider, target.model)
+    response.headers["X-Gateway-Usage-Source"] = usage.source
     return result

@@ -1,4 +1,3 @@
-
 # Contracts (agreed Day 1)
 
 ## Provider interface
@@ -341,3 +340,67 @@ policy (`ProviderError.counts_against_provider`): provider-side failures count
 against the provider, client or neutral errors do not. A client disconnect releases a
 half-open probe without a verdict. Retries and fallback still apply only before the
 first chunk.
+
+## Token usage (Week 3 Day 1)
+
+- Provider-reported usage is the source of truth. Groq usage passes through;
+  Gemini usage comes from `usageMetadata`, with completion tokens calculated
+  as total minus prompt tokens, including reported thinking tokens.
+- When provider usage is missing (all zeros), the gateway estimates usage
+  using `TOKEN_ENCODING` (default: `cl100k_base`) and chat-format overhead
+  (3 per message, 1 per name, and 3 for reply priming). Estimates are approximate
+  for other tokenizers. Non-text content is not counted.
+- The encoder loads in a background thread at startup. If it is disabled,
+  unavailable, or still loading, estimation uses UTF-8 bytes divided by 4,
+  rounded up.
+- Successful non-streaming responses include
+  `X-Gateway-Usage-Source: provider|estimated`.
+- Usage is logged at INFO through `gateway.usage` with the message `usage`.
+  Structured fields are supplied through Python logging's `extra` parameter:
+
+  | Field | Type | Description |
+  |---|---|---|
+  | `provider` | string | Selected provider |
+  | `model` | string | Selected upstream model |
+  | `prompt_tokens` | integer | Input token count |
+  | `completion_tokens` | integer | Output token count |
+  | `total_tokens` | integer | Total token count |
+  | `source` | string | `provider` or `estimated` |
+
+  Example JSON log (standard logging metadata omitted):
+
+  ```json
+  {
+    "logger": "gateway.usage",
+    "msg": "usage",
+    "provider": "gemini",
+    "model": "gemini-3.6-flash",
+    "prompt_tokens": 14,
+    "completion_tokens": 322,
+    "total_tokens": 336,
+    "source": "provider"
+  }
+  ```
+
+  Token counts match the settled response usage. Logs never contain prompt
+  or completion content.
+- Streaming usage counting is deferred to Week 3 Day 3.
+
+### Measured Token Estimation Comparison
+
+Model: `gemini-3.6-flash`
+
+Tokenizer: `cl100k_base`
+
+| Prompt type      | Provider tokens | Estimated tokens |    Error |
+| ---------------- | --------------: | ---------------: | -------: |
+| Short English    |              14 |               24 |  +71.43% |
+| Long English     |              40 |               54 |  +35.00% |
+| Programming code |              17 |               26 |  +52.94% |
+| Hindi            |              21 |               62 | +195.24% |
+| Paragraph        |              32 |               42 |  +31.25% |
+
+- Mean absolute error: 16.8 tokens.
+- Mean absolute percentage error: 77.17%.
+- All five measured prompts were overestimated.
+- Hindi demonstrated the largest estimation difference.

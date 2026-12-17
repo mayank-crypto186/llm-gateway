@@ -20,15 +20,20 @@ class Settings(BaseSettings):
     retry_max_retries: int = 2  # retries after the first attempt (3 attempts total)
     retry_base_delay: float = 0.5  # seconds; the backoff ceiling doubles each retry
     retry_max_delay: float = 8.0  # cap for one wait, and the longest Retry-After honored
-    
+
     # Path to the model routing YAML. Empty means app/model_routes.yaml.
     model_routes_path: str = ""
-    
+
     # Circuit breaker
     breaker_enabled: bool = True
     breaker_failure_threshold: int = 5
     breaker_cooldown_seconds: float = 30.0
     breaker_probe_lease_seconds: float = 90.0
+
+    # Token counting. Provider-reported usage always wins; this encoding is only
+    # used to estimate when a provider reports nothing. Empty disables tiktoken
+    # (a character heuristic is used instead).
+    token_encoding: str = "cl100k_base"
 
     # Ignore extra variables from .env
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
