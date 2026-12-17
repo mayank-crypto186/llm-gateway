@@ -4,6 +4,7 @@ Short timeouts on purpose: if Redis is slow, a request should not hang waiting f
 Everything that uses Redis must decide what to do when it is unavailable (fail open or fail closed).
 """
 import os
+from uuid import UUID
 
 import redis.asyncio as aioredis
 
@@ -21,3 +22,18 @@ def create_redis(url: str | None = None) -> aioredis.Redis:
 # Key naming: one prefix per feature, agreed between Person A and Person B.
 def breaker_key(provider: str) -> str:
     return f"cb:{provider}"
+
+
+def ratelimit_key(api_key_id: str | UUID) -> str:
+    """Normalize database UUIDs so equivalent IDs share one bucket."""
+    if isinstance(api_key_id, UUID):
+        return f"rl:{api_key_id}"
+    if not isinstance(api_key_id, str) or len(api_key_id) != 36:
+        raise ValueError("Expected an API key UUID")
+    try:
+        identifier = UUID(api_key_id)
+    except ValueError:
+        raise ValueError("Expected an API key UUID") from None
+    if str(identifier) != api_key_id.lower():
+        raise ValueError("Expected an API key UUID")
+    return f"rl:{identifier}"

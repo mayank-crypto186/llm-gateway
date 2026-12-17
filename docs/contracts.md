@@ -17,6 +17,38 @@ See `app/providers/base.py`. Owner: Person A.
 - `cache:exact:{hash}` — exact-match cache (Person A)
 - `cache:sem:{id}` — semantic cache entries (Person A)
 
+## Per-key request rate limiter
+
+The standalone limiter exposes `await check(api_key_id, limit_per_min, burst=None, cost=1)`.
+HTTP enforcement is still pending. Pass the authenticated database UUID as a
+`UUID` object or a hyphenated UUID string. Both map to `rl:{api_key_id}` with
+the canonical lowercase UUID. Raw credentials and authorization headers must
+never appear in Redis keys or logs because diagnostics can expose them.
+
+- The bucket starts full. Capacity defaults to `limit_per_min`, or `burst`
+  when supplied. It refills at `limit_per_min / 60` tokens per second up to
+  capacity. A successful request consumes `cost` tokens. Rejection consumes none.
+- Rate, capacity and cost must be integers from 1 through 2,147,483,647.
+  Cost cannot exceed capacity. This matches the PostgreSQL integer range
+  and keeps scaled balances exact in Lua. Invalid inputs raise `ValueError`.
+- One atomic Lua script uses Redis `TIME` in milliseconds and stores `units`
+  (60,000 per token) and `ts`. Each decision refreshes the idle TTL to
+  `ceil(60 * capacity / limit_per_min) + 60` seconds.
+- `RateLimitDecision` reports admission, capacity as `limit`, and whole tokens
+  remaining. `retry_after_s` is zero on admission or the wait to afford the
+  rejected cost. `reset_after_s` is the wait until full. Both waits round up
+  to seconds and assume no further consumption or clock changes.
+- If Redis time trails the stored timestamp by at most five seconds, existing
+  tokens remain spendable. Refill freezes until catch-up. The outstanding lag
+  is included before rounding each refill wait. Larger offsets cannot be
+  distinguished from corrupt future timestamps. The script raises a Redis
+  error without writing the bucket or refreshing its TTL. Checks can resume
+  when the offset returns within tolerance.
+- `FailOpenRateLimiter` logs the exception class on connection failures and
+  timeouts and allows the request with unknown remaining tokens (`None`)
+  and zero waits. Authentication, authorization, script, malformed state
+  and invalid response errors propagate.
+
 ## Circuit breaker store
 
 `app/breaker.py` defines the shared `BreakerStore` protocol. All methods are
