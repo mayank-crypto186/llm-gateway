@@ -119,7 +119,7 @@
 
 ### Structured Usage Logging
 
-Following peer review, usage logging is changed from formatted strings to structured fields using Python logging's `extra` parameter.
+Following peer review, usage logging was changed from formatted strings to structured fields using Python logging's `extra` parameter.
 
 The `gateway.usage` logger emits an event with the message `usage` and the following fields:
 
@@ -188,15 +188,15 @@ Tokenizer: `cl100k_base`
 - Circuit breaker opening, half-open probing and reopening
   behaved as expected.
 
+Post-review regression testing and Docker JSON log verification were completed successfully.
+
 ### Peer Review Improvements
 
 - Replaced formatted usage log messages with structured logging fields.
 - Preserved numerical token counts for direct querying and aggregation.
 - Updated the logging contract to document the structured fields.
-- Logging assertions and privacy tests must validate structured log attributes.
+- Updated logging assertions and privacy tests to validate structured log attributes.
 - No changes to token estimation, provider usage priority or API response schemas.
-
-Post-review regression testing and Docker JSON log verification are pending.
 
 ### Observations and Limitations
 
