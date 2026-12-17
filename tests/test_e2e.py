@@ -832,3 +832,42 @@ async def test_garbled_data_after_the_first_chunk_is_reported(client):
     assert json.loads(events[-1])["error"]["code"] == "invalid_stream_data"
     assert gemini.call_count == 1
     assert not groq.called
+
+# ---------- token usage ----------
+@pytest.mark.asyncio
+@respx.mock
+async def test_provider_reported_usage_is_kept_and_labelled(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["usage"] == {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+    }
+    assert resp.headers["x-gateway-usage-source"] == "provider"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_missing_provider_usage_is_estimated_and_labelled(client):
+    body = gemini_chat_body("Hello there friend")
+    del body["usageMetadata"]
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages("hi")}
+    )
+    assert resp.status_code == 200
+    # heuristic (the suite disables tiktoken): prompt 3+1+1+3 = 8, completion 18 bytes -> 5
+    assert resp.json()["usage"] == {
+        "prompt_tokens": 8,
+        "completion_tokens": 5,
+        "total_tokens": 13,
+    }
+    assert resp.headers["x-gateway-usage-source"] == "estimated"

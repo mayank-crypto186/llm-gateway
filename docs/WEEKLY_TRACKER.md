@@ -66,3 +66,21 @@
 - Confirmed unchanged breaker failure counts.
 - Verified half-open probe release and replacement probe acquisition.
 - Full regression suite: 344 tests passed.
+
+## Week 3 — Day 1: Person A
+
+**Status:** Completed
+
+- [x] Week 3 Day 1 — Person A: Token counting
+  - Provider-reported usage priority
+  - tiktoken estimation and heuristic fallback
+  - Background encoder initialization
+  - Usage source headers and structured logging
+  - Structured usage logging through Python's `extra` parameter
+  - Updated logging assertions and privacy tests
+  - 384 regression tests passed, 0 failures, 3 existing warnings
+  - Five live token-count comparisons completed
+  - Docker structured JSON logging verified using fake Groq
+  - All six usage fields and request ID correlation verified
+  - Peer review implementation feedback addressed
+  - Streaming usage deferred to Day 3
