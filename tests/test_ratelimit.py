@@ -176,7 +176,10 @@ async def test_unexpected_errors_propagate(error):
         await FailOpenRateLimiter(inner).check(KEY, 60)
 
 
-@pytest.mark.parametrize("reply", [None, [1], ["1", 0, 0, 1], [2, 0, 0, 1], [1, 0, 3, 1]])
+@pytest.mark.parametrize("reply", [
+    None, [1], ["1", 0, 0, 1, 0], [2, 0, 0, 1, 0], [1, 0, 3, 1, 0],
+    [1, 59, 0, 7, 5001], [1, 59, 0, 1, -1], [1, 59, 0, 1, 1000],
+])
 async def test_malformed_script_result_propagates(limiter, monkeypatch, reply):
     monkeypatch.setattr(limiter, "_script", AsyncMock(return_value=reply))
     with pytest.raises(ValueError):
@@ -195,7 +198,7 @@ async def test_malformed_script_result_propagates(limiter, monkeypatch, reply):
     [0, 0, 2, 6],  # Longer than a full refill.
 ])
 async def test_impossible_decisions_propagate(limiter, monkeypatch, reply):
-    monkeypatch.setattr(limiter, "_script", AsyncMock(return_value=reply))
+    monkeypatch.setattr(limiter, "_script", AsyncMock(return_value=[*reply, 0]))
     with pytest.raises(ValueError, match="Inconsistent"):
         await FailOpenRateLimiter(limiter).check(KEY, 60, burst=5, cost=2)
 
@@ -212,6 +215,7 @@ async def test_rounded_waits_share_fractional_balance(limiter, advance):
     ({"units": 1}, "incomplete rate limit bucket"),
     ({"units": "bad", "ts": 1}, "invalid rate limit balance"),
     ({"units": -1, "ts": 1}, "invalid rate limit balance"),
+    ({"units": 2**31 * 60000, "ts": 1}, "invalid rate limit balance"),
     ({"units": "1.5", "ts": 1}, "invalid rate limit balance"),
     ({"units": 0, "ts": "bad"}, "invalid rate limit timestamp"),
     ({"units": 0, "ts": -1}, "invalid rate limit timestamp"),
@@ -232,13 +236,74 @@ async def test_backward_clock_freezes_refill(client, limiter, advance):
     key = ratelimit_key(KEY)
     before = await client.hgetall(key)
     advance(-5000)
-    for step in (0, 4000, 1000):
+    for step, retry, reset in ((0, 6, 7), (4000, 2, 3), (1000, 1, 2)):
         advance(step)
         decision = await limiter.check(KEY, 60, burst=3, cost=2)
-        assert not decision.allowed and decision.remaining == 1
+        assert decision == RateLimitDecision(False, 3, 1, retry, reset)
         assert await client.hgetall(key) == before
     advance(1000)
     assert await limiter.check(KEY, 60, 3, cost=2) == RateLimitDecision(True, 3, 0, 0, 3)
+
+
+async def test_rollback_allows_spending_and_rounds_combined_wait_once(limiter, advance):
+    wrapped = FailOpenRateLimiter(limiter)
+    assert await wrapped.check(UUID(KEY), 120, 2) == RateLimitDecision(True, 2, 1, 0, 1)
+    advance(-500)
+    assert await wrapped.check(KEY, 120, 2) == RateLimitDecision(True, 2, 0, 0, 2)
+    assert await wrapped.check(UUID(KEY), 120, 2) == RateLimitDecision(False, 2, 0, 1, 2)
+    advance(999)
+    assert await wrapped.check(KEY, 120, 2) == RateLimitDecision(False, 2, 0, 1, 1)
+    advance(1)
+    assert await wrapped.check(KEY, 120, 2) == RateLimitDecision(True, 2, 0, 0, 1)
+
+
+async def test_large_rollback_preserves_bucket_and_recovers(client, limiter, advance):
+    wrapped = FailOpenRateLimiter(limiter)
+    await wrapped.check(KEY, 60, 1)
+    key = ratelimit_key(KEY)
+    advance(-5001)
+    before = await client.hgetall(key)
+    ttl = await client.pttl(key)
+    assert ttl > 0
+    with pytest.raises(redis_errors.ResponseError, match="invalid rate limit timestamp"):
+        await wrapped.check(KEY, 60, 1)
+    assert await client.hgetall(key) == before
+    assert await client.pttl(key) == ttl
+    advance(1)
+    assert await wrapped.check(KEY, 60, 1) == RateLimitDecision(False, 1, 0, 6, 6)
+    advance(6000)
+    assert await wrapped.check(KEY, 60, 1) == RateLimitDecision(True, 1, 0, 0, 1)
+
+
+async def test_forward_refill_and_reset(limiter, advance):
+    assert await limiter.check(KEY, 30, 3, 3) == RateLimitDecision(True, 3, 0, 0, 6)
+    advance(1500)
+    assert await limiter.check(KEY, 30, 3) == RateLimitDecision(False, 3, 0, 1, 5)
+    advance(500)
+    assert await limiter.check(KEY, 30, 3) == RateLimitDecision(True, 3, 0, 0, 6)
+
+
+async def test_maximum_inputs_and_exact_balance(client, limiter, advance):
+    maximum = 2**31 - 1
+    await limiter.check(KEY, maximum, maximum, maximum)
+    advance(59999)
+    await limiter.check(KEY, maximum)
+    assert int(await client.hget(ratelimit_key(KEY), "units")) == 59999 * maximum - 60000
+    advance(60000)
+    assert await limiter.check(KEY, maximum, maximum, maximum) == RateLimitDecision(
+        True, maximum, 0, 0, 60
+    )
+
+
+@pytest.mark.parametrize("field", ["limit_per_min", "burst", "cost"])
+@pytest.mark.parametrize("invalid", [2**31, float("inf"), float("-inf"), float("nan"), False])
+async def test_unsafe_numeric_inputs_never_reach_redis(limiter, monkeypatch, field, invalid):
+    script = AsyncMock()
+    monkeypatch.setattr(limiter, "_script", script)
+    args = {"limit_per_min": 60, field: invalid}
+    with pytest.raises(ValueError, match=field):
+        await FailOpenRateLimiter(limiter).check(KEY, **args)
+    script.assert_not_called()
 
 
 async def test_redis_script_error_propagates(client, limiter):
