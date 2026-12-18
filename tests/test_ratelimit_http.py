@@ -111,6 +111,26 @@ async def test_exhausted_bucket_returns_gateway_error(http, fake_pool):
         }
 
 
+async def test_models_refill_after_exhaustion(http, fake_pool, monkeypatch):
+    headers = make_key(fake_pool, 1)
+    first = await http.get(MODELS, headers=headers)
+    assert first.status_code == 200
+    assert first.headers["x-ratelimit-remaining"] == "0"
+    rejected = await http.get(MODELS, headers=headers)
+    assert rejected.status_code == 429
+    assert rejected.headers["retry-after"] == "60"
+
+    # fakeredis TIME reads time.time(). Advance one refill interval, below the 120s TTL.
+    refill_at = time.time() + 60
+    monkeypatch.setattr(time, "time", lambda: refill_at)
+    admitted = await http.get(MODELS, headers=headers)
+    assert admitted.status_code == 200
+    assert admitted.headers["x-ratelimit-limit"] == "1"
+    assert admitted.headers["x-ratelimit-remaining"] == "0"
+    assert admitted.headers["x-ratelimit-reset"] == "60"
+    assert "retry-after" not in admitted.headers
+
+
 async def test_rejection_preserves_request_id(http, fake_pool):
     headers = make_key(fake_pool, 1)
     await http.get(MODELS, headers=headers)
@@ -315,6 +335,50 @@ def lifecycle_resources(monkeypatch):
     return redis, groq, gemini
 
 
+def assert_runtime_state_cleared(app):
+    assert not hasattr(app.state, "redis")
+    assert app.state.breaker_store is None
+    assert app.state.rate_limiter is None
+
+
+async def test_lifespan_reinitializes_same_app(lifecycle_resources, monkeypatch):
+    first, groq, gemini = lifecycle_resources
+    second = Mock(aclose=AsyncMock())
+    main.Redis.from_url.side_effect = [first, second]
+    app = FastAPI()
+    async with main.lifespan(app):
+        assert app.state.redis is first
+        store = app.state.breaker_store
+        limiter = app.state.rate_limiter
+        assert store is not None and limiter is not None
+    assert_runtime_state_cleared(app)
+    first.aclose.assert_awaited_once_with()
+
+    monkeypatch.setattr(main.settings, "redis_url", "")
+    monkeypatch.setattr(main.settings, "breaker_enabled", False)
+    async with main.lifespan(app):
+        assert_runtime_state_cleared(app)
+
+    monkeypatch.setattr(main.settings, "breaker_enabled", True)
+    async with main.lifespan(app):
+        assert not hasattr(app.state, "redis")
+        assert isinstance(app.state.breaker_store, main.InMemoryBreakerStore)
+        assert app.state.rate_limiter is None
+    assert_runtime_state_cleared(app)
+
+    monkeypatch.setattr(main.settings, "redis_url", "redis://fake")
+    async with main.lifespan(app):
+        assert app.state.redis is second
+        assert isinstance(app.state.breaker_store, main.FailOpenBreakerStore)
+        assert app.state.breaker_store is not store
+        assert isinstance(app.state.rate_limiter, FailOpenRateLimiter)
+        assert app.state.rate_limiter is not limiter
+    assert_runtime_state_cleared(app)
+    first.aclose.assert_awaited_once_with()
+    second.aclose.assert_awaited_once_with()
+    assert groq.aclose.await_count == gemini.aclose.await_count == 4
+
+
 async def test_missing_script_support_warns_and_closes(lifecycle_resources, caplog):
     redis, _, _ = lifecycle_resources
     del redis.register_script
@@ -322,6 +386,7 @@ async def test_missing_script_support_warns_and_closes(lifecycle_resources, capl
     async with main.lifespan(app):
         assert app.state.rate_limiter is None
         assert "Redis client lacks register_script support" in caplog.text
+    assert_runtime_state_cleared(app)
     redis.aclose.assert_awaited_once_with()
 
 
@@ -343,7 +408,7 @@ async def test_lifespan_cleans_up_after_failure(lifecycle_resources, monkeypatch
         async with main.lifespan(app):
             assert failure == "shutdown"
             assert app.state.rate_limiter is not None
-    assert app.state.rate_limiter is None
+    assert_runtime_state_cleared(app)
     redis.aclose.assert_awaited_once_with()
     if failure != "breaker":
         groq.aclose.assert_awaited_once_with()

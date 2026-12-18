@@ -33,9 +33,15 @@ from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with db_lifespan(app), AsyncExitStack() as cleanup:
+    def clear_runtime_state():
         app.state.rate_limiter = None
+        app.state.breaker_store = None
+        # An absent Redis attribute denotes an unconfigured client.
+        if hasattr(app.state, "redis"):
+            del app.state.redis
 
+    clear_runtime_state()
+    async with db_lifespan(app), AsyncExitStack() as cleanup:
         if settings.redis_url:
             redis = Redis.from_url(
                 settings.redis_url,
@@ -45,6 +51,7 @@ async def lifespan(app: FastAPI):
                 health_check_interval=30,
             )
             cleanup.push_async_callback(redis.aclose)
+            cleanup.callback(clear_runtime_state)
             app.state.redis = redis
 
             if callable(getattr(redis, "register_script", None)):
@@ -52,13 +59,13 @@ async def lifespan(app: FastAPI):
                     RedisBreakerStore(redis)
                 )
                 app.state.rate_limiter = FailOpenRateLimiter(TokenBucketLimiter(redis))
-                cleanup.callback(setattr, app.state, "rate_limiter", None)
             else:
                 logging.getLogger("gateway.ratelimit").warning(
                     "Redis client lacks register_script support. Rate limiting is disabled."
                 )
         elif settings.breaker_enabled:
             # Keep one process-local breaker store shared by both request paths.
+            cleanup.callback(clear_runtime_state)
             app.state.breaker_store = InMemoryBreakerStore()
 
         groq = GroqProvider()
