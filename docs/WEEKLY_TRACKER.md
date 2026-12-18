@@ -157,4 +157,14 @@
 - [x] Preserved pricing and token-counting functionality
 - [x] Combined regression suite — 585 passed, 0 failures
 - [x] Git whitespace validation
-- [ ] Final approval and merge of PR #33
+
+### Additional Peer Review Corrections
+
+- [x] Gemini response structure validation
+- [x] Normalized malformed responses into HTTP 502
+- [x] Malformed response regression tests
+- [x] Valid response compatibility verification
+- [x] Gemini adapter tests — 40 passed
+- [x] Full regression suite — 613 passed, 0 failures
+- [x] Compilation, linting and whitespace validation
+- [ ] Final peer review and merge

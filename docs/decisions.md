@@ -448,3 +448,25 @@ initialized resources and the database lifespan are cleaned up.
 
 HTTP rate limiting for chat completions remains outside
 the scope of this integration.
+
+### Additional Peer Review Correction — Gemini Response Validation
+
+- Added explicit structural validation for Gemini completion responses.
+- Validated candidates, content, parts, finish reasons, prompt feedback
+  and token usage metadata.
+- Malformed completion responses are normalized into HTTP 502
+  with the `provider_error` code.
+- Preserved blocked-prompt and empty-response error handling.
+- Preserved cached-token metadata and thinking-token accounting.
+- Added 28 regression cases without removing existing tests.
+- Existing streaming implementation remains unchanged.
+
+#### Validation Results
+
+- Gemini adapter tests: 40 passed.
+- Malformed response regression cases: 24 passed.
+- Response compatibility regression cases: 4 passed.
+- Full regression suite: 613 passed, 0 failures.
+- Execution time: 179.12 seconds.
+- Three existing dependency deprecation warnings.
+- Python compilation, Pyflakes and Git whitespace checks passed.

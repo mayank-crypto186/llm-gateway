@@ -156,19 +156,43 @@ def build_payload(req: ChatCompletionRequest) -> dict:
     return payload
 
 
+def _invalid_completion_response() -> ProviderError:
+    """Normalize malformed Gemini completion responses."""
+    return ProviderError(
+        502,
+        "provider_error",
+        "Gemini returned an invalid completion response",
+        False,
+        provider="gemini",
+    )
+
+
 def parse_response(
-    data: dict,
+    data: object,
     model: str,
 ) -> ChatCompletionResponse:
-    """Translate a Gemini response into the OpenAI format."""
+    """Translate a validated Gemini response into OpenAI format."""
 
-    candidates = data.get("candidates") or []
+    if not isinstance(data, dict):
+        raise _invalid_completion_response()
+
+    # Missing candidates are valid for blocked or empty responses.
+    candidates = data.get("candidates", [])
+
+    if not isinstance(candidates, list):
+        raise _invalid_completion_response()
+
+    feedback = data.get("promptFeedback", {})
+
+    if not isinstance(feedback, dict):
+        raise _invalid_completion_response()
+
+    block = feedback.get("blockReason")
+
+    if block is not None and not isinstance(block, str):
+        raise _invalid_completion_response()
 
     if not candidates:
-        block = (
-            data.get("promptFeedback") or {}
-        ).get("blockReason")
-
         if block:
             raise ProviderError(
                 400,
@@ -186,47 +210,89 @@ def parse_response(
             provider="gemini",
         )
 
+    if any(not isinstance(item, dict) for item in candidates):
+        raise _invalid_completion_response()
+
     cand = candidates[0]
 
-    parts = (
-        cand.get("content") or {}
-    ).get("parts") or []
+    # Finish-only candidates can omit content and parts.
+    content = cand.get("content", {})
 
-    # Ignore thought parts while preserving reported token usage.
-    text = "".join(
-        p.get("text", "")
-        for p in parts
-        if not p.get("thought")
-    )
+    if not isinstance(content, dict):
+        raise _invalid_completion_response()
+
+    parts = content.get("parts", [])
+
+    if not isinstance(parts, list):
+        raise _invalid_completion_response()
+
+    text_parts = []
+
+    for part in parts:
+        if not isinstance(part, dict):
+            raise _invalid_completion_response()
+
+        thought = part.get("thought", False)
+
+        if not isinstance(thought, bool):
+            raise _invalid_completion_response()
+
+        part_text = part.get("text", "")
+
+        if not isinstance(part_text, str):
+            raise _invalid_completion_response()
+
+        # Ignore thought and non-text parts.
+        if not thought:
+            text_parts.append(part_text)
+
+    text = "".join(text_parts)
+
+    finish_reason = cand.get("finishReason", "STOP")
+
+    if not isinstance(finish_reason, str):
+        raise _invalid_completion_response()
 
     finish = FINISH_REASON_MAP.get(
-        cand.get("finishReason", "STOP"),
+        finish_reason,
         "stop",
     )
 
-    # Provider-reported token usage.
-    meta = data.get("usageMetadata") or {}
+    # Preserve existing defaults for missing usage metadata.
+    meta = data.get("usageMetadata", {})
 
-    prompt_tokens = meta.get(
-        "promptTokenCount",
-        0,
-    )
+    if not isinstance(meta, dict):
+        raise _invalid_completion_response()
+
+    prompt_tokens = meta.get("promptTokenCount", 0)
 
     total_tokens = meta.get(
         "totalTokenCount",
         prompt_tokens,
     )
 
-    # Gemini includes cached input tokens inside promptTokenCount.
-    # Preserve the cached subset for discounted cost calculation.
-    cached_tokens = meta.get(
-        "cachedContentTokenCount"
-    )
+    # Reject malformed counts, including bools and non-integers.
+    if (
+        type(prompt_tokens) is not int
+        or type(total_tokens) is not int
+        or prompt_tokens < 0
+        or total_tokens < 0
+    ):
+        raise _invalid_completion_response()
+
+    # Cached input tokens are included in promptTokenCount.
+    cached_tokens = meta.get("cachedContentTokenCount")
+
+    if cached_tokens is not None:
+        if (
+            type(cached_tokens) is not int
+            or cached_tokens < 0
+            or cached_tokens > prompt_tokens
+        ):
+            raise _invalid_completion_response()
 
     details = (
-        PromptTokensDetails(
-            cached_tokens=cached_tokens
-        )
+        PromptTokensDetails(cached_tokens=cached_tokens)
         if cached_tokens is not None
         else None
     )
@@ -238,9 +304,7 @@ def parse_response(
         choices=[
             Choice(
                 index=0,
-                message=ResponseMessage(
-                    content=text
-                ),
+                message=ResponseMessage(content=text),
                 finish_reason=finish,
             )
         ],
