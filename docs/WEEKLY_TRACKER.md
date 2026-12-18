@@ -164,7 +164,13 @@
 - [x] Normalized malformed responses into HTTP 502
 - [x] Malformed response regression tests
 - [x] Valid response compatibility verification
-- [x] Gemini adapter tests — 40 passed
-- [x] Full regression suite — 613 passed, 0 failures
 - [x] Compilation, linting and whitespace validation
+### Token Usage Consistency — Peer Review Correction
+
+- [x] Reject inconsistent Gemini token counts
+- [x] Normalize invalid usage into HTTP 502 provider_error
+- [x] Preserve valid zero-completion-token responses
+- [x] Add two regression tests
+- [x] Gemini adapter suite — 42 passed
+- [x] Full regression suite — 615 passed, 0 failures
 - [ ] Final peer review and merge

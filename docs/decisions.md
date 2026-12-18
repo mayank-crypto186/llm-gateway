@@ -470,3 +470,12 @@ the scope of this integration.
 - Execution time: 179.12 seconds.
 - Three existing dependency deprecation warnings.
 - Python compilation, Pyflakes and Git whitespace checks passed.
+
+### Token Usage Consistency Validation
+
+- Reject inconsistent Gemini usage where totalTokenCount
+  is less than promptTokenCount.
+- Normalize invalid token counts into HTTP 502 provider_error.
+- Preserve valid zero-completion-token responses.
+- Added two regression tests.
+- Gemini adapter suite: 42 passed, 0 failures.

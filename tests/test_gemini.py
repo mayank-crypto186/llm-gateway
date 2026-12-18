@@ -589,6 +589,16 @@ async def test_timeout_maps_to_504():
             },
             id="invalid-total-count",
         ),
+        pytest.param(
+            {
+                **OK_BODY,
+                "usageMetadata": {
+                    "promptTokenCount": 5,
+                    "totalTokenCount": 4,
+                },
+            },
+            id="total-tokens-less-than-prompt-tokens",
+        ),
     ],
 )
 @respx.mock
@@ -769,6 +779,37 @@ async def test_valid_parts_and_cached_usage_are_preserved():
             result.usage.prompt_tokens_details.cached_tokens
             == 40
         )
+
+    finally:
+        await provider.aclose()
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_equal_prompt_and_total_tokens_are_accepted():
+    body = {
+        **OK_BODY,
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 0,
+            "totalTokenCount": 5,
+        },
+    }
+
+    respx.post(URL).mock(
+        return_value=httpx.Response(200, json=body)
+    )
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        base_url=BASE,
+    )
+
+    try:
+        result = await provider.chat(make_req())
+
+        assert result.usage.prompt_tokens == 5
+        assert result.usage.completion_tokens == 0
+        assert result.usage.total_tokens == 5
 
     finally:
         await provider.aclose()

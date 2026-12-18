@@ -277,6 +277,7 @@ def parse_response(
         or type(total_tokens) is not int
         or prompt_tokens < 0
         or total_tokens < 0
+        or total_tokens < prompt_tokens
     ):
         raise _invalid_completion_response()
 
@@ -310,10 +311,7 @@ def parse_response(
         ],
         usage=Usage(
             prompt_tokens=prompt_tokens,
-            completion_tokens=max(
-                total_tokens - prompt_tokens,
-                0,
-            ),
+            completion_tokens=total_tokens - prompt_tokens,
             total_tokens=total_tokens,
             prompt_tokens_details=details,
         ),
