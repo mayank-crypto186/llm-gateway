@@ -20,7 +20,7 @@ See `app/providers/base.py`. Owner: Person A.
 ## Per-key request rate limiter
 
 The standalone limiter exposes `await check(api_key_id, limit_per_min, burst=None, cost=1)`.
-HTTP enforcement is still pending. Pass the authenticated database UUID as a
+Pass the authenticated database UUID as a
 `UUID` object or a hyphenated UUID string. Both map to `rl:{api_key_id}` with
 the canonical lowercase UUID. Raw credentials and authorization headers must
 never appear in Redis keys or logs because diagnostics can expose them.
@@ -48,6 +48,46 @@ never appear in Redis keys or logs because diagnostics can expose them.
   timeouts and allows the request with unknown remaining tokens (`None`)
   and zero waits. Authentication, authorization, script, malformed state
   and invalid response errors propagate.
+
+## HTTP rate limiting
+
+`GET /v1/models` authenticates the API key before checking quota. Missing,
+invalid and revoked keys consume no tokens. Each authenticated key has an
+independent bucket keyed by its database UUID. `POST /v1/chat/completions`
+is not covered by this HTTP integration.
+
+The bucket starts full. Capacity defaults to the key's `rate_limit_per_min`
+unless a burst capacity is configured. Tokens refill continuously at
+`rate_limit_per_min / 60` per second, up to capacity. Admission costs one
+token. Rejected requests consume none.
+
+When the balance is known, both admitted and rejected requests receive:
+
+| Header | Meaning |
+| --- | --- |
+| `X-RateLimit-Limit` | Configured bucket capacity in tokens |
+| `X-RateLimit-Remaining` | Whole tokens remaining after the decision |
+| `X-RateLimit-Reset` | Approximate seconds until full, rounded up, assuming no further consumption |
+
+When fewer than one token remains, the gateway returns HTTP 429.
+`Retry-After` gives the seconds until one token is available, rounded up.
+For example, an empty bucket at three requests per minute can return
+`Retry-After: 20` with this response:
+
+```json
+{
+  "error": {
+    "type": "rate_limit_error",
+    "code": "rate_limit_exceeded",
+    "message": "Rate limit exceeded. Retry after 20 seconds."
+  }
+}
+```
+
+Redis connection failures and timeouts fail open. Authenticated requests
+proceed without the three quota headers while the balance is unknown.
+Normal enforcement resumes when Redis recovers. If Redis is disabled or
+the client lacks script registration support, no limiter is installed.
 
 ## Circuit breaker store
 

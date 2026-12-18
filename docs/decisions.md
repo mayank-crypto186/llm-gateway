@@ -418,3 +418,33 @@ initialized resources and the database lifespan are cleaned up.
 - Removed model rejection and model listing verified.
 - Cost calculation following provider fallback verified.
 - Existing retry, circuit-breaker and streaming tests passed.
+
+### Post-Merge Integration Verification
+
+- Integrated PR #32 (HTTP rate limiting) into the pricing branch.
+- Synchronized with main commit `1912484`.
+- Resolved the application lifecycle conflict in `app/main.py`.
+- Preserved a shared AsyncExitStack for exception-safe resource cleanup.
+- Preserved Redis-backed rate limiting and circuit-breaker integration.
+- Preserved pricing initialization, cached-token accounting,
+  scheduled pricing and cost response headers.
+- HTTP rate-limiting and pricing contracts were merged successfully.
+
+#### Combined Regression Results
+
+| Test group | Result |
+|---|---:|
+| Health integration and HTTP rate limiting | 35 passed |
+| Token counting and pricing | 84 passed |
+| Provider adapters and end-to-end tests | 74 passed |
+| Streaming and mid-stream failures | 38 passed |
+| Full regression suite | 585 passed |
+
+- Zero test failures.
+- Three existing dependency deprecation warnings.
+- Full regression execution time: 204.73 seconds.
+- Git staged whitespace checks passed.
+- No unresolved merge conflicts.
+
+HTTP rate limiting for chat completions remains outside
+the scope of this integration.
