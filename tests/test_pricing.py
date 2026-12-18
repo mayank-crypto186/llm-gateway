@@ -237,3 +237,201 @@ def test_every_routed_model_has_a_complete_price(monkeypatch):
     monkeypatch.setattr(settings, "prices_path", "")
     missing = unpriced_routed_models(load_prices(KNOWN), load_router(KNOWN))
     assert not missing, f"models without a complete price in model_prices.yaml: {missing}"
+
+@pytest.mark.parametrize(
+    "cached, expected",
+    [
+        (None, "0.0001200000"),
+        (0, "0.0001200000"),
+        (40, "0.0000840000"),
+        (100, "0.0000300000"),
+    ],
+)
+def test_cached_input_cost(cached, expected):
+    table = make_table(
+        1,
+        2,
+        cached_input=0.1,
+    )
+
+    reported = TokenUsage(
+        100,
+        10,
+        110,
+        "provider",
+        cached_tokens=cached,
+    )
+
+    cost = calculate_cost(
+        table,
+        "gemini",
+        "gem-x",
+        reported,
+    )
+
+    assert cost.priced
+    assert cost.amount == Decimal(expected)
+
+
+def test_estimated_usage_does_not_assume_cache_hits():
+    table = make_table(1, 2, cached_input=0.1)
+
+    reported = TokenUsage(
+        100,
+        10,
+        110,
+        "estimated",
+    )
+
+    cost = calculate_cost(
+        table, "gemini", "gem-x", reported
+    )
+
+    assert cost.amount == Decimal("0.0001200000")
+
+
+def test_missing_cached_price_returns_unknown_cost():
+    reported = TokenUsage(
+        100,
+        10,
+        110,
+        "provider",
+        cached_tokens=40,
+    )
+
+    cost = calculate_cost(
+        make_table(),
+        "gemini",
+        "gem-x",
+        reported,
+    )
+
+    assert not cost.priced
+    assert cost.amount is None
+
+
+@pytest.mark.parametrize("cached", [-1, 101])
+def test_invalid_cached_count_returns_unknown_cost(cached):
+    reported = TokenUsage(
+        100,
+        10,
+        110,
+        "provider",
+        cached_tokens=cached,
+    )
+
+    cost = calculate_cost(
+        make_table(cached_input=0.1),
+        "gemini",
+        "gem-x",
+        reported,
+    )
+
+    assert not cost.priced
+    assert cost.amount is None
+
+
+def test_total_is_rounded_after_adding_raw_costs():
+    table = make_table(
+        "0.00005",
+        "0.00005",
+    )
+
+    cost = calculate_cost(
+        table,
+        "gemini",
+        "gem-x",
+        usage(1, 1),
+    )
+
+    assert cost.amount == Decimal("0.0000000001")
+
+
+@pytest.mark.parametrize(
+    "cached_price",
+    [-1, True, "nan", 2],
+)
+def test_invalid_cached_price_is_rejected(cached_price):
+    with pytest.raises(PriceConfigError):
+        make_table(
+            1,
+            2,
+            cached_input=cached_price,
+        )
+
+
+def test_scheduled_pricing_changes_without_reloading(monkeypatch):
+    from datetime import date
+
+    table = make_table(
+        0.75,
+        3.75,
+        cached_input=0.075,
+        scheduled=[
+            {
+                "effective_from": "2027-01-01",
+                "input": 1.50,
+                "cached_input": 0.15,
+                "output": 7.50,
+            }
+        ],
+    )
+
+    reported = TokenUsage(
+        1000,
+        500,
+        1500,
+        "provider",
+        cached_tokens=400,
+    )
+
+    monkeypatch.setattr(
+        pricing,
+        "_utc_today",
+        lambda: date(2026, 12, 31),
+    )
+
+    before = calculate_cost(
+        table, "gemini", "gem-x", reported
+    )
+
+    monkeypatch.setattr(
+        pricing,
+        "_utc_today",
+        lambda: date(2027, 1, 1),
+    )
+
+    after = calculate_cost(
+        table, "gemini", "gem-x", reported
+    )
+
+    assert before.amount == Decimal("0.002355")
+    assert after.amount == Decimal("0.004710")
+
+
+def test_invalid_scheduled_date_is_rejected():
+    with pytest.raises(PriceConfigError):
+        make_table(
+            scheduled=[
+                {
+                    "effective_from": "invalid-date",
+                    "input": 1.5,
+                    "cached_input": 0.15,
+                    "output": 7.5,
+                }
+            ]
+        )
+
+
+def test_duplicate_scheduled_dates_are_rejected():
+    period = {
+        "effective_from": "2027-01-01",
+        "input": 1.5,
+        "cached_input": 0.15,
+        "output": 7.5,
+    }
+
+    with pytest.raises(PriceConfigError):
+        make_table(
+            scheduled=[period, period]
+        )

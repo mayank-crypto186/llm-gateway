@@ -207,3 +207,28 @@ docker compose down -v
 ```
 
 **Warning:** `docker compose down -v` deletes the persisted database data.
+
+### Model availability and migration
+
+The Week 3 Day 2 update removes two model IDs that are no
+longer available through our current provider setup.
+
+| Removed model | Recommended replacement |
+|---|---|
+| `gemini-3.7-flash` | `gemini-3.8-flash` |
+| `llama-3.1-8b-instant` | `openai/gpt-oss-20b` |
+
+This is a breaking change for clients explicitly requesting
+the removed model IDs.
+
+Existing requests for these models return HTTP 404 with
+the `model_not_found` error code.
+
+Clients should update their configured model names or query
+`GET /v1/models` to discover supported models.
+
+The `default` model group remains available for automatic
+provider routing and fallback.
+
+Removed models are not silently mapped to replacement models,
+because their capabilities, behavior and pricing may differ.

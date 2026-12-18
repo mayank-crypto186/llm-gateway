@@ -14,7 +14,7 @@ from app.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
 )
-
+from pydantic import ValidationError
 
 class GroqProvider(Provider):
     name = "groq"
@@ -59,7 +59,16 @@ class GroqProvider(Provider):
 
         # OpenAI-compatible providers already return the OpenAI format;
         # extra fields are ignored by the Pydantic model.
-        return ChatCompletionResponse.model_validate(resp.json())
+        try:
+            return ChatCompletionResponse.model_validate(resp.json())
+        except (ValidationError, ValueError) as exc:
+            raise ProviderError(
+                502,
+                "provider_error",
+                "Groq returned an invalid completion response",
+                False,
+                provider=self.name,
+            ) from exc
 
     async def stream(self, req: ChatCompletionRequest):
         """Yield OpenAI-format chunks from an OpenAI-compatible streaming API."""

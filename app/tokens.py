@@ -17,7 +17,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from app.config import settings
-from app.schemas import ChatCompletionResponse, Usage
+from app.schemas import (
+    ChatCompletionResponse,
+    PromptTokensDetails,
+    Usage,
+)
 
 logger = logging.getLogger("gateway.usage")
 
@@ -152,12 +156,21 @@ class TokenUsage:
     completion_tokens: int
     total_tokens: int
     source: Literal["provider", "estimated"]
+    cached_tokens: int | None = None
 
     def to_usage(self) -> Usage:
+        details = None
+
+        if self.cached_tokens is not None:
+            details = PromptTokensDetails(
+                cached_tokens=self.cached_tokens
+            )
+
         return Usage(
             prompt_tokens=self.prompt_tokens,
             completion_tokens=self.completion_tokens,
             total_tokens=self.total_tokens,
+            prompt_tokens_details=details,
         )
 
 
@@ -172,23 +185,59 @@ def completion_text(response: ChatCompletionResponse) -> str:
     return "".join((choice.message.content or "") for choice in response.choices)
 
 
-def resolve_usage(provider_usage: Usage | None, messages, completion: str) -> TokenUsage:
-    """Provider-reported usage if there is any, otherwise an estimate."""
+def resolve_usage(
+    provider_usage: Usage | None,
+    messages,
+    completion: str,
+) -> TokenUsage:
+
     if provider_usage_reported(provider_usage):
         prompt = provider_usage.prompt_tokens
         completion_tokens = provider_usage.completion_tokens
-        total = provider_usage.total_tokens or (prompt + completion_tokens)
-        return TokenUsage(prompt, completion_tokens, total, "provider")
+        total = provider_usage.total_tokens or (
+            prompt + completion_tokens
+        )
+
+        details = provider_usage.prompt_tokens_details
+
+        cached_tokens = (
+            details.cached_tokens
+            if details is not None
+            else None
+        )
+
+        return TokenUsage(
+            prompt,
+            completion_tokens,
+            total,
+            "provider",
+            cached_tokens=cached_tokens,
+        )
+
     prompt = estimate_prompt_tokens(messages)
     completion_tokens = count_text_tokens(completion)
-    return TokenUsage(prompt, completion_tokens, prompt + completion_tokens, "estimated")
+
+    return TokenUsage(
+        prompt,
+        completion_tokens,
+        prompt + completion_tokens,
+        "estimated",
+    )
 
 
 def apply_usage(
-    messages, response: ChatCompletionResponse, provider: str, model: str
+    messages,
+    response: ChatCompletionResponse,
+    provider: str,
+    model: str,
 ) -> TokenUsage:
-    """Settle response usage and log structured token counts."""
-    usage = resolve_usage(response.usage, messages, completion_text(response))
+
+    usage = resolve_usage(
+        response.usage,
+        messages,
+        completion_text(response),
+    )
+
     response.usage = usage.to_usage()
 
     logger.info(
@@ -199,6 +248,7 @@ def apply_usage(
             "prompt_tokens": usage.prompt_tokens,
             "completion_tokens": usage.completion_tokens,
             "total_tokens": usage.total_tokens,
+            "cached_tokens": usage.cached_tokens,
             "source": usage.source,
         },
     )

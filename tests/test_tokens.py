@@ -299,3 +299,108 @@ def test_start_loading_does_not_block_or_restart(monkeypatch):
     time.sleep(0.05)  # let the background thread run
     assert calls == ["cl100k_base"]
     assert tokens.encoder_status() == "loading"
+
+def test_cached_tokens_survive_usage_settlement():
+    r = response(
+        usage=Usage(
+            prompt_tokens=100,
+            completion_tokens=20,
+            total_tokens=120,
+            prompt_tokens_details={
+                "cached_tokens": 60
+            },
+        )
+    )
+
+    result = tokens.apply_usage(
+        [],
+        r,
+        "groq",
+        "openai/gpt-oss-20b",
+    )
+
+    assert result.cached_tokens == 60
+
+    assert (
+        r.usage.model_dump()["prompt_tokens_details"]
+        == {"cached_tokens": 60}
+    )
+
+    assert result.prompt_tokens == 100
+    assert result.total_tokens == 120
+
+
+def test_usage_without_cache_metadata_keeps_original_shape():
+    reported = Usage(
+        prompt_tokens=5,
+        completion_tokens=2,
+        total_tokens=7,
+    )
+
+    assert reported.model_dump() == {
+        "prompt_tokens": 5,
+        "completion_tokens": 2,
+        "total_tokens": 7,
+    }
+
+
+def test_estimated_usage_has_no_cached_tokens():
+    result = tokens.resolve_usage(
+        None,
+        [{"role": "user", "content": "hello"}],
+        "hello",
+    )
+
+    assert result.source == "estimated"
+    assert result.cached_tokens is None
+
+
+@pytest.mark.parametrize(
+    "cached",
+    [-1, 101, True, 2.5],
+)
+def test_malformed_cached_token_metadata_is_rejected(cached):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Usage(
+            prompt_tokens=100,
+            completion_tokens=10,
+            total_tokens=110,
+            prompt_tokens_details={
+                "cached_tokens": cached
+            },
+        )
+
+
+def test_cached_tokens_are_logged(caplog):
+    caplog.set_level(
+        logging.INFO,
+        logger="gateway.usage",
+    )
+
+    r = response(
+        usage=Usage(
+            prompt_tokens=100,
+            completion_tokens=10,
+            total_tokens=110,
+            prompt_tokens_details={
+                "cached_tokens": 40
+            },
+        )
+    )
+
+    tokens.apply_usage(
+        [],
+        r,
+        "groq",
+        "openai/gpt-oss-20b",
+    )
+
+    record = next(
+        record
+        for record in caplog.records
+        if record.getMessage() == "usage"
+    )
+
+    assert record.cached_tokens == 40

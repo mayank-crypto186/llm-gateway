@@ -320,3 +320,101 @@ All four scenarios matched the expected cost exactly.
 - Fake-provider container was stopped.
 - Normal gateway configuration was restored.
 - Health and readiness checks passed after restoration.
+
+### Peer Review Improvements
+
+| Decision | Rationale |
+|---|---|
+| Preserve cached-token metadata | Prevent loss of provider-reported cache usage. |
+| Separate cached and uncached input pricing | Apply the appropriate input rate to each token category. |
+| Round total cost after addition | Avoid intermediate rounding errors. |
+| AsyncExitStack startup cleanup | Close initialized resources when startup fails. |
+| Effective-date pricing | Apply scheduled price changes without restarting the gateway. |
+| Explicit model migration | Avoid silently redirecting unavailable model IDs. |
+
+### Updated Pricing Configuration
+
+Verified as of 2026-12-18.
+
+All prices are in USD per million tokens.
+
+| Model | Input | Cached input | Output |
+|---|---:|---:|---:|
+| gemini-3.6-flash | 0.75 | 0.075 | 3.75 |
+| gemini-3.8-flash | 0.75 | 0.075 | 3.75 |
+| openai/gpt-oss-20b | 0.17 | 0.09 | 0.36 |
+
+Both Gemini models are scheduled to change on 2027-01-01:
+
+- Input: 1.50 USD per million tokens.
+- Cached input: 0.15 USD per million tokens.
+- Output: 7.50 USD per million tokens.
+
+The Groq cached-input rate uses the published model-specific
+list price, rather than deriving a rate from a general
+percentage discount.
+
+Pricing references:
+
+- https://aistudio.google.com/docs/pricing
+- https://console.groq.com/docs/model/openai/gpt-oss-20b
+- https://console.groq.com/docs/prompt-caching
+
+### Model Availability and Backward Compatibility
+
+Gemini 3.7 Flash and Llama 3.1 8B Instant are unavailable
+through our current provider setup.
+
+Their removal is intentional rather than an accidental
+routing regression.
+
+| Previous model | Replacement |
+|---|---|
+| gemini-3.7-flash | gemini-3.8-flash |
+| llama-3.1-8b-instant | openai/gpt-oss-20b |
+
+This introduces a breaking change for clients requesting
+the removed model IDs.
+
+Silent aliases were deliberately avoided because replacement
+models may have different capabilities and costs.
+
+Migration guidance is documented in the README and API
+contract.
+
+### Startup Resource Management
+
+Redis and provider clients are registered with AsyncExitStack
+immediately after initialization.
+
+If routing or pricing configuration loading fails, previously
+initialized resources and the database lifespan are cleaned up.
+
+### Cost Accounting Limitations
+
+- Cache discounts require provider-reported cached-token counts.
+- Estimated usage cannot reliably identify cache hits.
+- Scheduled prices use UTC date boundaries.
+- Provider invoices may include additional charges.
+- Cache storage and other non-token charges are excluded.
+- Future provider pricing changes still require configuration
+  maintenance.
+- Streaming cost accounting remains scheduled for Day 3.
+
+### Post-Review Verification
+
+- Previous regression baseline: 513 passed.
+- Additional regression cases: 46 passed.
+- Focused regression coverage: 149 passed.
+- Full regression suite: 559 passed, 0 failures.
+- Execution time: 148.02 seconds.
+- Three existing dependency deprecation warnings.
+- Python compilation, Pyflakes and Git whitespace checks passed.
+- Pyflakes reported zero findings.
+- Cached-token preservation and discounted pricing verified.
+- Correct Decimal rounding verified.
+- Scheduled Gemini pricing verified across the effective date.
+- Startup resource cleanup verified for missing and malformed pricing files.
+- Removed model rejection and model listing verified.
+- Cost calculation following provider fallback verified.
+- Existing retry, circuit-breaker and streaming tests passed.

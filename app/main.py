@@ -1,7 +1,6 @@
 
 import math
-from contextlib import asynccontextmanager
-
+from contextlib import AsyncExitStack, asynccontextmanager
 from redis.asyncio import Redis
 from app.config import settings
 from fastapi import Depends, FastAPI, Request, Response
@@ -31,8 +30,11 @@ from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with db_lifespan(app):
-        redis = None
+    async with AsyncExitStack() as stack:
+
+        await stack.enter_async_context(
+            db_lifespan(app)
+        )
 
         if settings.redis_url:
             redis = Redis.from_url(
@@ -42,35 +44,46 @@ async def lifespan(app: FastAPI):
                 socket_timeout=0.5,
                 health_check_interval=30,
             )
+
+            stack.push_async_callback(redis.aclose)
+
             app.state.redis = redis
 
             if hasattr(redis, "register_script"):
                 app.state.breaker_store = FailOpenBreakerStore(
                     RedisBreakerStore(redis)
                 )
+
         elif settings.breaker_enabled:
-            # Keep one process-local breaker store shared by both request paths.
             app.state.breaker_store = InMemoryBreakerStore()
 
+        groq = GroqProvider()
+        stack.push_async_callback(groq.aclose)
+
+        gemini = GeminiProvider()
+        stack.push_async_callback(gemini.aclose)
+
         app.state.providers = {
-            "groq": GroqProvider(),
-            "gemini": GeminiProvider(),
+            "groq": groq,
+            "gemini": gemini,
         }
 
-        app.state.router = load_router(set(app.state.providers))
+        app.state.router = load_router(
+            set(app.state.providers)
+        )
+
+        app.state.prices = load_prices(
+            set(app.state.providers)
+        )
+
+        log_unpriced(
+            app.state.prices,
+            app.state.router,
+        )
+
         start_encoder_loading()
-        app.state.prices = load_prices(set(app.state.providers))
-        log_unpriced(app.state.prices, app.state.router)
 
-        try:
-            yield
-        finally:
-            for provider in app.state.providers.values():
-                await provider.aclose()
-
-            if redis is not None:
-                await redis.aclose()
-
+        yield
 
 app = FastAPI(
     title="LLM Gateway",

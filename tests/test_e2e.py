@@ -12,9 +12,11 @@ from app.config import settings
 from app.main import app, require_api_key
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
-from app.router import build_router
 from app.breaker import BreakerConfig, InMemoryBreakerStore, State
-from app.pricing import build_prices
+from app.router import build_router, load_router
+from app.pricing import build_prices, load_prices
+from app import pricing
+from datetime import date
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -38,6 +40,7 @@ E2E_PRICES = {
         "gemini-e2e": {
             "provider": "gemini",
             "input": 1.0,
+            "cached_input": 0.10,
             "output": 4.0,
             "as_of": "2026-12-01",
             "source": "https://example.com/pricing",
@@ -45,6 +48,7 @@ E2E_PRICES = {
         "llama-e2e": {
             "provider": "groq",
             "input": 0.5,
+            "cached_input": 0.25,
             "output": 1.0,
             "as_of": "2026-12-01",
             "source": "https://example.com/pricing",
@@ -954,3 +958,507 @@ async def test_requests_still_work_without_a_price_table(client):
     )
     assert resp.status_code == 200
     assert "x-gateway-cost-usd" not in resp.headers
+
+
+# ---------- cached-token cost integration ----------
+
+
+def mock_cached_usage_response(
+    provider,
+    cached_tokens,
+):
+    if provider == "gemini":
+        body = gemini_chat_body()
+
+        body["usageMetadata"] = {
+            "promptTokenCount": 100,
+            "candidatesTokenCount": 20,
+            "totalTokenCount": 120,
+        }
+
+        if cached_tokens is not None:
+            body["usageMetadata"][
+                "cachedContentTokenCount"
+            ] = cached_tokens
+
+        route = respx.route(
+            method="POST",
+            path=f"{GEMINI_PATH}:generateContent",
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json=body,
+            )
+        )
+
+        return "gemini-e2e", route
+
+    body = groq_chat_body()
+
+    body["usage"] = {
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "total_tokens": 120,
+    }
+
+    if cached_tokens is not None:
+        body["usage"]["prompt_tokens_details"] = {
+            "cached_tokens": cached_tokens
+        }
+
+    route = respx.post(
+        f"{GROQ_BASE}/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json=body,
+        )
+    )
+
+    return "llama-e2e", route
+
+
+@pytest.mark.parametrize(
+    "provider, cached_tokens, expected_cost",
+    [
+        ("gemini", None, "0.0001800000"),
+        ("gemini", 0, "0.0001800000"),
+        ("gemini", 40, "0.0001440000"),
+        ("groq", None, "0.0000700000"),
+        ("groq", 0, "0.0000700000"),
+        ("groq", 40, "0.0000600000"),
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_cached_token_cost_end_to_end(
+    client,
+    provider,
+    cached_tokens,
+    expected_cost,
+):
+    model, route = mock_cached_usage_response(
+        provider,
+        cached_tokens,
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": model,
+            "messages": messages(),
+        },
+    )
+
+    assert resp.status_code == 200
+
+    assert (
+        resp.headers["x-gateway-provider"]
+        == provider
+    )
+
+    assert (
+        resp.headers["x-gateway-usage-source"]
+        == "provider"
+    )
+
+    assert (
+        resp.headers["x-gateway-cost-usd"]
+        == expected_cost
+    )
+
+    usage = resp.json()["usage"]
+
+    assert usage["prompt_tokens"] == 100
+    assert usage["completion_tokens"] == 20
+    assert usage["total_tokens"] == 120
+
+    if cached_tokens is None:
+        assert (
+            "prompt_tokens_details"
+            not in usage
+        )
+
+    else:
+        assert (
+            usage["prompt_tokens_details"]
+            == {"cached_tokens": cached_tokens}
+        )
+
+    assert route.call_count == 1
+
+
+# ---------- malformed cached-token metadata ----------
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["gemini", "groq"],
+)
+@pytest.mark.parametrize(
+    "cached_tokens",
+    [-1, 101, True, 2.5],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_invalid_cached_token_metadata_returns_502(
+    client,
+    provider,
+    cached_tokens,
+):
+    model, route = mock_cached_usage_response(
+        provider,
+        cached_tokens,
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": model,
+            "messages": messages(),
+        },
+    )
+
+    assert resp.status_code == 502
+
+    assert (
+        resp.json()["error"]["code"]
+        == "provider_error"
+    )
+
+    assert (
+        "x-gateway-cost-usd"
+        not in resp.headers
+    )
+
+    assert route.call_count == 1
+
+
+# ---------- cached cost after provider fallback ----------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_cached_token_cost_uses_fallback_provider(
+    client,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        settings,
+        "retry_max_retries",
+        0,
+    )
+
+    gemini = respx.route(
+        method="POST",
+        path=f"{GEMINI_PATH}:generateContent",
+    ).mock(
+        return_value=httpx.Response(
+            503,
+            json=_503,
+        )
+    )
+
+    _, groq = mock_cached_usage_response(
+        "groq",
+        40,
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "e2e-chain",
+            "messages": messages(),
+        },
+    )
+
+    assert resp.status_code == 200
+
+    assert (
+        resp.headers["x-gateway-provider"]
+        == "groq"
+    )
+
+    assert (
+        resp.headers["x-gateway-model"]
+        == "llama-e2e"
+    )
+
+    assert (
+        resp.headers["x-gateway-fallbacks"]
+        == "1"
+    )
+
+    assert (
+        resp.headers["x-gateway-cost-usd"]
+        == "0.0000600000"
+    )
+
+    assert (
+        resp.json()["usage"]["prompt_tokens_details"]
+        == {"cached_tokens": 40}
+    )
+
+    assert gemini.call_count == 1
+    assert groq.call_count == 1
+
+
+# ---------- missing cached-input price ----------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_cache_hit_without_cached_price_omits_cost(
+    client,
+    monkeypatch,
+):
+    groq_price = {
+        key: value
+        for key, value in E2E_PRICES["models"][
+            "llama-e2e"
+        ].items()
+        if key != "cached_input"
+    }
+
+    monkeypatch.setattr(
+        app.state,
+        "prices",
+        build_prices(
+            {
+                "models": {
+                    "llama-e2e": groq_price
+                }
+            },
+            {"gemini", "groq"},
+        ),
+    )
+
+    model, route = mock_cached_usage_response(
+        "groq",
+        40,
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": model,
+            "messages": messages(),
+        },
+    )
+
+    assert resp.status_code == 200
+
+    assert (
+        "x-gateway-cost-usd"
+        not in resp.headers
+    )
+
+    assert (
+        resp.json()["usage"]["prompt_tokens_details"]
+        == {"cached_tokens": 40}
+    )
+
+    assert route.call_count == 1
+
+
+# ---------- removed model compatibility ----------
+
+
+@pytest.mark.parametrize(
+    "removed_model",
+    [
+        "gemini-3.7-flash",
+        "llama-3.1-8b-instant",
+    ],
+)
+@pytest.mark.asyncio
+@respx.mock
+async def test_removed_model_returns_404(
+    client,
+    monkeypatch,
+    removed_model,
+):
+    monkeypatch.setattr(
+        settings,
+        "model_routes_path",
+        "",
+    )
+
+    monkeypatch.setattr(
+        app.state,
+        "router",
+        load_router(
+            {"gemini", "groq"}
+        ),
+    )
+
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": removed_model,
+            "messages": messages(),
+        },
+    )
+
+    assert resp.status_code == 404
+
+    assert (
+        resp.json()["error"]["code"]
+        == "model_not_found"
+    )
+
+    assert len(respx.calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_shipped_model_listing_excludes_removed_models(
+    client,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        settings,
+        "model_routes_path",
+        "",
+    )
+
+    monkeypatch.setattr(
+        app.state,
+        "router",
+        load_router(
+            {"gemini", "groq"}
+        ),
+    )
+
+    resp = await client.get(
+        "/v1/models"
+    )
+
+    assert resp.status_code == 200
+
+    ids = {
+        model["id"]
+        for model in resp.json()["data"]
+    }
+
+    assert ids == {
+        "default",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "openai/gpt-oss-20b",
+    }
+
+    assert "gemini-3.7-flash" not in ids
+    assert "llama-3.1-8b-instant" not in ids
+
+    for model_id in ids:
+        assert app.state.router.resolve(
+            model_id
+        )
+
+
+# ---------- scheduled pricing end to end ----------
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_scheduled_gemini_price_change_end_to_end(
+    client,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        settings,
+        "model_routes_path",
+        "",
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "prices_path",
+        "",
+    )
+
+    monkeypatch.setattr(
+        app.state,
+        "router",
+        load_router(
+            {"gemini", "groq"}
+        ),
+    )
+
+    monkeypatch.setattr(
+        app.state,
+        "prices",
+        load_prices(
+            {"gemini", "groq"}
+        ),
+    )
+
+    body = gemini_chat_body()
+
+    body["usageMetadata"] = {
+        "promptTokenCount": 100,
+        "cachedContentTokenCount": 40,
+        "candidatesTokenCount": 20,
+        "totalTokenCount": 120,
+    }
+
+    route = respx.route(
+        method="POST",
+        path=(
+            "/v1beta/models/"
+            "gemini-3.6-flash:generateContent"
+        ),
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json=body,
+        )
+    )
+
+    payload = {
+        "model": "gemini-3.6-flash",
+        "messages": messages(),
+    }
+
+    monkeypatch.setattr(
+        pricing,
+        "_utc_today",
+        lambda: date(2026, 12, 31),
+    )
+
+    before = await client.post(
+        "/v1/chat/completions",
+        json=payload,
+    )
+
+    assert before.status_code == 200
+
+    assert (
+        before.headers["x-gateway-cost-usd"]
+        == "0.0001230000"
+    )
+
+    monkeypatch.setattr(
+        pricing,
+        "_utc_today",
+        lambda: date(2027, 1, 1),
+    )
+
+    after = await client.post(
+        "/v1/chat/completions",
+        json=payload,
+    )
+
+    assert after.status_code == 200
+
+    assert (
+        after.headers["x-gateway-cost-usd"]
+        == "0.0002460000"
+    )
+
+    assert (
+        before.json()["usage"]
+        == after.json()["usage"]
+    )
+
+    assert route.call_count == 2

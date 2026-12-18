@@ -134,6 +134,7 @@ Adapters raise:
 | Provider 401/403 (our key is bad) | 502 | provider_auth_error | api_error | no |
 | Provider 429 | 429 | provider_rate_limited | rate_limit_error | yes |
 | Provider 5xx | 502 | provider_error | api_error | yes |
+| Invalid non-streaming completion response (including invalid cached-token metadata) | 502 | provider_error | api_error | no |
 | Provider 408/504 or network timeout | 504 | provider_timeout | timeout_error | yes |
 | Connection failure | 502 | provider_unreachable | api_error | yes |
 | Provider 4xx (other than 401/403, 408, or 429) | same | provider_bad_request | invalid_request_error | no |
@@ -165,7 +166,7 @@ Timeouts (environment variables, seconds):
 - A stream that ends without `[DONE]` (error event or dropped connection) did not finish. Clients must not treat partial text as a complete answer.
 - A stream that ends early without a finish reason is reported as `stream_truncated`.
 - A client disconnect stops the upstream provider stream and closes the connection.
-- Mid-stream failure handling is a first version; Week 2 Day 5 finalizes it.
+- Mid-stream error handling and explicit ASGI response-level cleanup were completed in Week 2 Day 5. No retry or fallback occurs after the first chunk; a disconnect releases upstream resources and any owned half-open probe without recording a provider failure.
 
 ## Retry policy
 
@@ -292,6 +293,7 @@ configured, its check is `not_configured` and does not by itself make the
 instance unready.
 
 The Redis client is initialized during application startup when `REDIS_URL` is configured and closed during application shutdown.
+The application lifespan uses `AsyncExitStack`: the database lifespan is entered first, and Redis and provider clients are registered for cleanup as soon as they are created. If routing or pricing initialization fails, already-initialized resources are closed. A missing or invalid pricing file raises `PriceConfigError` and prevents successful startup.
 
 A dependency failure should make the instance unready; it should not be treated as an application liveness failure.
 
@@ -346,6 +348,17 @@ first chunk.
 - Provider-reported usage is the source of truth. Groq usage passes through;
   Gemini usage comes from `usageMetadata`, with completion tokens calculated
   as total minus prompt tokens, including reported thinking tokens.
+- Provider-reported cached tokens are a subset of prompt tokens, not additional
+  tokens. Day 2 preserves Groq's `usage.prompt_tokens_details.cached_tokens`
+  and normalizes Gemini's `usageMetadata.cachedContentTokenCount` into the
+  same field. Cached tokens do not change the provider's total token count.
+  Absent cache metadata is not fabricated, and an explicitly reported zero
+  remains zero. Estimated usage never assumes cache hits.
+- A reported cached-token count must be a non-negative integer and cannot
+  exceed prompt tokens. Invalid metadata is rejected with a normalized
+  HTTP 502 `provider_error` response for non-streaming requests.
+  When cache metadata is absent, the original three-count response shape
+  is preserved.
 - When provider usage is missing (all zeros), the gateway estimates usage
   using `TOKEN_ENCODING` (default: `cl100k_base`) and chat-format overhead
   (3 per message, 1 per name, and 3 for reply priming). Estimates are approximate
@@ -365,6 +378,7 @@ first chunk.
   | `prompt_tokens` | integer | Input token count |
   | `completion_tokens` | integer | Output token count |
   | `total_tokens` | integer | Total token count |
+  | `cached_tokens` | integer or null | Provider-reported cached prompt tokens; null if unknown |
   | `source` | string | `provider` or `estimated` |
 
   Example JSON log (standard logging metadata omitted):
@@ -378,6 +392,7 @@ first chunk.
     "prompt_tokens": 14,
     "completion_tokens": 322,
     "total_tokens": 336,
+    "cached_tokens": null,
     "source": "provider"
   }
   ```
@@ -405,43 +420,207 @@ Tokenizer: `cl100k_base`
 - All five measured prompts were overestimated.
 - Hindi demonstrated the largest estimation difference.
 
-## Cost calculation
+## Model routing and fallback
+
+- Model routes are configured in `app/model_routes.yaml` (override with
+  `MODEL_ROUTES_PATH`). Direct model names map to a provider; model groups
+  contain an ordered list of provider/model targets. Names must be unique.
+- `Router.resolve` rejects unknown model names with HTTP 404
+  `model_not_found` before making a provider request.
+- Authenticated `GET /v1/models` advertises the configured model names and
+  groups. It reflects the same routing configuration used for chat requests.
+- Each target gets its own retry attempts. Fallback can occur for eligible
+  provider failures, including circuit-open rejections, missing or invalid
+  provider credentials and upstream 404 responses. Unsupported client input
+  does not trigger fallback.
+- Eligible pre-first-chunk stream failures can fall back; no retry or
+  fallback occurs once streaming has started.
+- If all targets fail, the final target's error is returned.
+- Successful responses identify the serving provider and model through
+  `X-Gateway-Provider`, `X-Gateway-Model` and `X-Gateway-Fallbacks`.
+- Retry/fallback logs include `provider_fallback` and `fallback_exhausted`.
+
+### Active models and migration (Week 3 Day 2)
+
+| Model | Provider |
+|---|---|
+| `gemini-3.6-flash` | Gemini |
+| `gemini-3.8-flash` | Gemini |
+| `openai/gpt-oss-20b` | Groq |
+
+The `default` group routes in this order:
+
+1. Gemini 3.6 Flash.
+2. Gemini 3.8 Flash.
+3. Groq GPT-OSS 20B.
+
+The two previous model IDs are unavailable through the project's current
+provider setup and have intentionally been removed from the shipped routes.
+
+| Removed model ID | Recommended replacement |
+|---|---|
+| `gemini-3.7-flash` | `gemini-3.8-flash` |
+| `llama-3.1-8b-instant` | `openai/gpt-oss-20b` |
+
+This is a breaking change for clients explicitly requesting removed model
+IDs. Requests for these IDs return HTTP 404 `model_not_found`, without a
+provider call, and the removed names are no longer advertised in
+`GET /v1/models`. Clients can use the replacement IDs or the `default`
+group. No silent aliases are created because model capabilities, behavior
+and pricing may differ. Live compatibility of the replacement models is
+not established by mocked integration tests.
+
+## Cost calculation (Week 3 Day 2)
 
 - Model prices are maintained in `app/model_prices.yaml`.
-- Prices are expressed in USD per million tokens.
-- Cost is calculated using the settled prompt and completion token counts.
+  `PRICES_PATH` can override the configured file.
+- Prices are expressed in USD per 1,000,000 tokens and represent standard
+  paid-tier list prices, irrespective of the API account's free-tier usage.
+- Cost is calculated from settled prompt and completion token counts using
+  the actual serving provider and model.
 - Provider-reported usage takes priority over estimated usage.
+- Input, cached input and output rates are tracked separately. Gemini output
+  usage includes reported thinking tokens.
+- Every shipped routed model must have a complete standard input/output
+  pricing entry, as verified by the pricing contract tests.
+
+### Pricing configuration and effective dates
+
+Prices checked on 2026-12-18 (USD per million tokens):
+
+| Model | Input | Cached input | Output |
+|---|---:|---:|---:|
+| `gemini-3.6-flash` | 0.75 | 0.075 | 3.75 |
+| `gemini-3.8-flash` | 0.75 | 0.075 | 3.75 |
+| `openai/gpt-oss-20b` | 0.17 | 0.09 | 0.36 |
+
+Both Gemini models have scheduled replacement rates effective 2027-01-01:
+
+| Input | Cached input | Output |
+|---:|---:|---:|
+| 1.50 | 0.15 | 7.50 |
+
+Pricing references:
+
+- https://aistudio.google.com/docs/pricing
+- https://console.groq.com/docs/model/openai/gpt-oss-20b
+- https://console.groq.com/docs/prompt-caching
+
+The Groq cached-input rate is the published model-specific list rate,
+rather than a rate derived from the general percentage discount.
+
+The YAML file has a `currency: USD` field and a `models` mapping. Model
+entries include `provider`, `input`, `output`, optional `cached_input`,
+and pricing provenance (`as_of` and `source`). A price of `null` means
+unknown, not free.
+
+An optional `scheduled` list contains dated replacement rates. Each entry
+requires `effective_from` (an ISO date), `input`, `cached_input` and
+`output`. Scheduled entries inherit the base model's source and lookup
+date unless overridden. The most recent effective entry at or before the
+current UTC date is used. Before the earliest scheduled date, the base
+rates apply. A scheduled price change does not require an application
+restart. Future changes not present in the file still require maintenance.
+
+Invalid prices, unknown providers, malformed configuration, invalid dates,
+duplicate effective dates and cached rates above the standard input rate
+are rejected. A missing or unreadable file fails startup; an explicitly
+unknown or incomplete model price produces an unknown cost.
 
 ### Cost formula
 
-Total cost (USD) =
-(prompt_tokens * input_price + completion_tokens * output_price) / 1,000,000
+Using settled usage:
+
+```text
+uncached_tokens = prompt_tokens - cached_tokens
+
+raw_input_cost =
+    (uncached_tokens * input_price
+     + cached_tokens * cached_input_price) / 1,000,000
+
+raw_output_cost = completion_tokens * output_price / 1,000,000
+
+total_cost_usd = round_half_up(raw_input_cost + raw_output_cost, 10)
+```
+
+Calculations use `Decimal`. The total is rounded after adding the
+unrounded input and output costs, to ten decimal places using
+`ROUND_HALF_UP`. Individually rounded input and output amounts are for
+reporting only; their sum may differ from the rounded total by one unit
+of precision.
+
+### Missing pricing and cache metadata
+
+- Missing cached-token metadata and estimated usage use the standard
+  input rate for every prompt token.
+- Invalid cached-token counts are rejected by the usage schema; direct
+  cost calculation with invalid token counts returns an unknown cost.
+- A positive provider-reported cache hit with no configured cached-input
+  price produces an unknown cost rather than inventing a discount.
+- Missing or incomplete standard pricing also produces an unknown cost.
+  Unknown costs are never reported as zero. A genuinely configured free
+  price or zero-token usage may produce a known zero cost.
 
 ### Response header
 
-Successful non-streaming responses include `X-Gateway-Cost-USD`
-when a cost can be calculated.
+Successful non-streaming responses include `X-Gateway-Cost-USD` when
+the cost is known. The value is a fixed-point USD decimal string with
+ten decimal places.
 
-Example: `X-Gateway-Cost-USD: 0.0000026500`
+Example: `X-Gateway-Cost-USD: 0.0000026500` for five prompt and five
+completion tokens on the listed Groq model without reported cache hits.
+
+If cost is unknown, the cost header is omitted. The response body retains
+the OpenAI-compatible usage schema and `X-Gateway-Usage-Source` identifies
+the source of the token counts.
 
 ### Fallback behaviour
 
-Cost is calculated using the actual serving provider and model,
-not the originally requested model.
+Cost is calculated using the actual serving provider and model, not the
+originally requested model or group name. This also applies to cache
+discounts and effective-date pricing. The current per-response estimate
+does not account for unreported costs from failed upstream attempts.
 
 ### Cost logging
 
-Cost logs include:
+The `gateway.usage` logger retains a formatted cost message and supplies
+structured fields for querying and aggregation.
 
-- Provider
-- Model
-- Total cost in USD
-- Input cost in USD
-- Output cost in USD
-- Usage source
-- Request ID
+| Field | Type | Description |
+|---|---|---|
+| `provider` | string | Actual serving provider |
+| `model` | string | Actual serving model |
+| `prompt_tokens` | integer | Settled prompt token count |
+| `completion_tokens` | integer | Settled completion token count |
+| `total_tokens` | integer | Settled total token count |
+| `cached_tokens` | integer | Cached tokens used in cost calculation; zero if no discount is assumed |
+| `uncached_tokens` | integer | Prompt tokens charged at the standard rate |
+| `cost_usd` | decimal string | Total cost, ten decimal places |
+| `input_usd` | decimal string | Input cost, ten decimal places |
+| `output_usd` | decimal string | Output cost, ten decimal places |
+| `usage_source` | string | `provider` or `estimated` |
+| `request_id` | string | Request correlation supplied by logging context |
 
-Cost logs can be correlated with usage and access logs through
-the request ID.
+For example, 1,000 prompt tokens (400 cached) and 500 completion tokens
+on Groq GPT-OSS 20B yield:
 
-Streaming cost accounting is deferred to Week 3 Day 3.
+```text
+uncached input: 600 * 0.17 / 1,000,000 = 0.0001020000
+cached input:   400 * 0.09 / 1,000,000 = 0.0000360000
+input cost:                            0.0001380000
+output cost:    500 * 0.36 / 1,000,000 = 0.0001800000
+total cost:                            0.0003180000
+```
+
+Cost, usage and access logs can be correlated via the request ID.
+Prompt and completion content is excluded from usage and cost logs.
+
+### Limitations
+
+- Calculated costs are configured token-based estimates, not verified
+  provider invoices.
+- Estimates without cache metadata assume the standard input rate.
+- Cache storage fees, grounding, tooling, alternate service tiers and
+  other additional charges are outside the current calculation.
+- The gateway selects scheduled rates by UTC date at cost calculation time.
+- Streaming token and cost accounting is deferred to Week 3 Day 3.
