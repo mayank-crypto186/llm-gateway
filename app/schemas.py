@@ -1,6 +1,6 @@
 from typing import Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer, model_validator
 
 
 # ---------- Request ----------
@@ -23,10 +23,40 @@ class ChatCompletionRequest(BaseModel):
 
 
 # ---------- Response ----------
+class PromptTokensDetails(BaseModel):
+    cached_tokens: int | None = Field(
+        default=None,
+        ge=0,
+        strict=True,
+    )
+
+
 class Usage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    prompt_tokens_details: PromptTokensDetails | None = None
+
+    @model_validator(mode="after")
+    def validate_cached_tokens(self):
+        details = self.prompt_tokens_details
+
+        if details is not None and details.cached_tokens is not None:
+            if details.cached_tokens > self.prompt_tokens:
+                raise ValueError(
+                    "Cached tokens cannot exceed prompt tokens"
+                )
+
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_usage(self, handler):
+        data = handler(self)
+
+        if self.prompt_tokens_details is None:
+            data.pop("prompt_tokens_details", None)
+
+        return data
 
 
 class ResponseMessage(BaseModel):

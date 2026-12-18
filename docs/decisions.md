@@ -216,3 +216,266 @@ Structured JSON output depends on the logging formatter correctly serializing th
 
 - Week 3 Day 2: Model pricing table and per-request cost calculation.
 - Week 3 Day 3: Streaming token accounting and usage logging integration.
+
+## Week 3 Day 2 — Model Pricing and Cost Calculation
+
+### Implementation decisions
+
+- Maintain model prices in a separate YAML configuration.
+- Use settled token usage for cost calculation.
+- Calculate cost using the actual serving model after fallback.
+- Return calculated cost through the X-Gateway-Cost-USD header.
+- Log input, output and total costs with request ID correlation.
+- Validate pricing configuration during application startup.
+
+### Pricing configuration
+
+Prices configured as of 2026-12-17, in USD per million tokens:
+
+| Model | Provider | Input | Output |
+|---|---|---:|---:|
+| gemini-3.6-flash | Gemini | 0.75 | 3.75 |
+| gemini-3.8-flash | Gemini | 0.75 | 3.75 |
+| openai/gpt-oss-20b | Groq | 0.17 | 0.36 |
+
+Pricing references:
+
+- https://aistudio.google.com/docs/pricing
+- https://console.groq.com/docs/model/openai/gpt-oss-20b
+
+### Pricing assumptions
+
+- Standard paid-tier text pricing is used.
+- Gemini output pricing includes thinking tokens.
+- Free-tier, batch, flex, priority, caching, storage and grounding
+  charges are excluded.
+- Gemini prices are scheduled to increase on 2027-01-01
+  to $1.50 input and $7.50 output per million tokens.
+- Update the pricing configuration when the new rates take effect.
+
+### Model routing changes
+
+- Replaced gemini-3.7-flash with gemini-3.8-flash.
+- Replaced llama-3.1-8b-instant with openai/gpt-oss-20b.
+- Updated README model examples.
+- Ensured every routed model has a complete pricing entry.
+
+Updated default routing chain:
+
+gemini-3.6-flash -> gemini-3.8-flash -> openai/gpt-oss-20b
+
+These changes affect the publicly exposed model IDs.
+
+### Validation results
+
+- Full regression suite: 513 passed, 0 failures,
+  3 existing deprecation warnings in 98.83 seconds.
+- Python compilation and Pyflakes checks passed.
+- Git whitespace validation passed.
+- Docker build, startup, health and readiness checks passed.
+- Model listing verified.
+- Updated Redis lifespan test mocks for pricing integration.
+
+### Manual cost verification
+
+Docker fake-provider testing used 5 prompt tokens and
+5 completion tokens for each successful response.
+
+| Scenario | Expected cost | Reported cost |
+|---|---:|---:|
+| Direct Gemini | 0.0000225000 | 0.0000225000 |
+| Direct Groq | 0.0000026500 | 0.0000026500 |
+| Healthy default route | 0.0000225000 | 0.0000225000 |
+| Default fallback to Groq | 0.0000026500 | 0.0000026500 |
+
+All four scenarios matched the expected cost exactly.
+
+### Fallback verification
+
+- Simulated five consecutive upstream HTTP 500 failures.
+- Gemini 3.6 Flash failed three attempts.
+- Gemini 3.8 Flash failed two attempts.
+- Gemini circuit breaker opened at the configured threshold.
+- Further Gemini attempts were rejected by the breaker.
+- Groq returned HTTP 200 with two recorded fallbacks.
+- Six actual upstream calls were recorded:
+  five failures and one success.
+- Cost was calculated using the successful Groq model.
+- Response headers, usage logs and cost logs shared
+  the same request ID.
+
+### Limitations
+
+- Live Gemini verification was blocked by provider timeouts.
+- Live Groq verification was blocked by a missing API key.
+- Manual cost verification was completed using fake providers.
+- Live compatibility of the updated model IDs remains unverified.
+- Calculated costs represent configured token-based estimates,
+  not independently verified provider invoices.
+- Streaming cost accounting is deferred to Day 3.
+
+### Environment restoration
+
+- Fake-provider controls were reset.
+- Fake-provider container was stopped.
+- Normal gateway configuration was restored.
+- Health and readiness checks passed after restoration.
+
+### Peer Review Improvements
+
+| Decision | Rationale |
+|---|---|
+| Preserve cached-token metadata | Prevent loss of provider-reported cache usage. |
+| Separate cached and uncached input pricing | Apply the appropriate input rate to each token category. |
+| Round total cost after addition | Avoid intermediate rounding errors. |
+| AsyncExitStack startup cleanup | Close initialized resources when startup fails. |
+| Effective-date pricing | Apply scheduled price changes without restarting the gateway. |
+| Explicit model migration | Avoid silently redirecting unavailable model IDs. |
+
+### Updated Pricing Configuration
+
+Verified as of 2026-12-18.
+
+All prices are in USD per million tokens.
+
+| Model | Input | Cached input | Output |
+|---|---:|---:|---:|
+| gemini-3.6-flash | 0.75 | 0.075 | 3.75 |
+| gemini-3.8-flash | 0.75 | 0.075 | 3.75 |
+| openai/gpt-oss-20b | 0.17 | 0.09 | 0.36 |
+
+Both Gemini models are scheduled to change on 2027-01-01:
+
+- Input: 1.50 USD per million tokens.
+- Cached input: 0.15 USD per million tokens.
+- Output: 7.50 USD per million tokens.
+
+The Groq cached-input rate uses the published model-specific
+list price, rather than deriving a rate from a general
+percentage discount.
+
+Pricing references:
+
+- https://aistudio.google.com/docs/pricing
+- https://console.groq.com/docs/model/openai/gpt-oss-20b
+- https://console.groq.com/docs/prompt-caching
+
+### Model Availability and Backward Compatibility
+
+Gemini 3.7 Flash and Llama 3.1 8B Instant are unavailable
+through our current provider setup.
+
+Their removal is intentional rather than an accidental
+routing regression.
+
+| Previous model | Replacement |
+|---|---|
+| gemini-3.7-flash | gemini-3.8-flash |
+| llama-3.1-8b-instant | openai/gpt-oss-20b |
+
+This introduces a breaking change for clients requesting
+the removed model IDs.
+
+Silent aliases were deliberately avoided because replacement
+models may have different capabilities and costs.
+
+Migration guidance is documented in the README and API
+contract.
+
+### Startup Resource Management
+
+Redis and provider clients are registered with AsyncExitStack
+immediately after initialization.
+
+If routing or pricing configuration loading fails, previously
+initialized resources and the database lifespan are cleaned up.
+
+### Cost Accounting Limitations
+
+- Cache discounts require provider-reported cached-token counts.
+- Estimated usage cannot reliably identify cache hits.
+- Scheduled prices use UTC date boundaries.
+- Provider invoices may include additional charges.
+- Cache storage and other non-token charges are excluded.
+- Future provider pricing changes still require configuration
+  maintenance.
+- Streaming cost accounting remains scheduled for Day 3.
+
+### Post-Review Verification
+
+- Previous regression baseline: 513 passed.
+- Additional regression cases: 46 passed.
+- Focused regression coverage: 149 passed.
+- Full regression suite: 559 passed, 0 failures.
+- Execution time: 148.02 seconds.
+- Three existing dependency deprecation warnings.
+- Python compilation, Pyflakes and Git whitespace checks passed.
+- Pyflakes reported zero findings.
+- Cached-token preservation and discounted pricing verified.
+- Correct Decimal rounding verified.
+- Scheduled Gemini pricing verified across the effective date.
+- Startup resource cleanup verified for missing and malformed pricing files.
+- Removed model rejection and model listing verified.
+- Cost calculation following provider fallback verified.
+- Existing retry, circuit-breaker and streaming tests passed.
+
+### Post-Merge Integration Verification
+
+- Integrated PR #32 (HTTP rate limiting) into the pricing branch.
+- Synchronized with main commit `1912484`.
+- Resolved the application lifecycle conflict in `app/main.py`.
+- Preserved a shared AsyncExitStack for exception-safe resource cleanup.
+- Preserved Redis-backed rate limiting and circuit-breaker integration.
+- Preserved pricing initialization, cached-token accounting,
+  scheduled pricing and cost response headers.
+- HTTP rate-limiting and pricing contracts were merged successfully.
+
+#### Combined Regression Results
+
+| Test group | Result |
+|---|---:|
+| Health integration and HTTP rate limiting | 35 passed |
+| Token counting and pricing | 84 passed |
+| Provider adapters and end-to-end tests | 74 passed |
+| Streaming and mid-stream failures | 38 passed |
+| Full regression suite | 585 passed |
+
+- Zero test failures.
+- Three existing dependency deprecation warnings.
+- Full regression execution time: 204.73 seconds.
+- Git staged whitespace checks passed.
+- No unresolved merge conflicts.
+
+HTTP rate limiting for chat completions remains outside
+the scope of this integration.
+
+### Additional Peer Review Correction — Gemini Response Validation
+
+- Added explicit structural validation for Gemini completion responses.
+- Validated candidates, content, parts, finish reasons, prompt feedback
+  and token usage metadata.
+- Malformed completion responses are normalized into HTTP 502
+  with the `provider_error` code.
+- Preserved blocked-prompt and empty-response error handling.
+- Preserved cached-token metadata and thinking-token accounting.
+- Added 28 regression cases without removing existing tests.
+- Existing streaming implementation remains unchanged.
+
+#### Validation Results
+
+- Gemini adapter tests: 40 passed.
+- Malformed response regression cases: 24 passed.
+- Response compatibility regression cases: 4 passed.
+- Full regression suite: 613 passed, 0 failures.
+- Execution time: 179.12 seconds.
+- Three existing dependency deprecation warnings.
+- Python compilation, Pyflakes and Git whitespace checks passed.
+
+### Token Usage Consistency Validation
+
+- Reject inconsistent Gemini usage where totalTokenCount
+  is less than promptTokenCount.
+- Normalize invalid token counts into HTTP 502 provider_error.
+- Preserve valid zero-completion-token responses.
+- Added two regression tests.
+- Gemini adapter suite: 42 passed, 0 failures.

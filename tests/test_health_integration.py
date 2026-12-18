@@ -1,7 +1,7 @@
 
 import json
 from contextlib import asynccontextmanager
-
+from types import SimpleNamespace
 import httpx
 import pytest
 import pytest_asyncio
@@ -346,7 +346,10 @@ async def test_lifespan_initializes_and_closes_redis(monkeypatch):
     monkeypatch.setattr(main, "Redis", FakeRedis)
     monkeypatch.setattr(main, "GroqProvider", FakeProvider)
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
-    monkeypatch.setattr(main, "load_router", lambda providers: object())
+    monkeypatch.setattr(
+    main,
+    "load_router",
+    lambda providers: SimpleNamespace(models={}, groups={}),)
     monkeypatch.setattr(settings, "redis_url", "redis://localhost:6379/0")
 
     test_app = FastAPI()
@@ -374,7 +377,10 @@ async def test_lifespan_skips_redis_when_not_configured(monkeypatch):
     monkeypatch.setattr(main, "db_lifespan", fake_db_lifespan)
     monkeypatch.setattr(main, "GroqProvider", FakeProvider)
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
-    monkeypatch.setattr(main, "load_router", lambda providers: object())
+    monkeypatch.setattr(
+    main,
+    "load_router",
+    lambda providers: SimpleNamespace(models={}, groups={}),)
     monkeypatch.setattr(settings, "redis_url", "")
     monkeypatch.setattr(settings, "breaker_enabled", True)
 
@@ -383,3 +389,98 @@ async def test_lifespan_skips_redis_when_not_configured(monkeypatch):
     async with main.lifespan(test_app):
         assert not hasattr(test_app.state, "redis")
         assert isinstance(test_app.state.breaker_store, InMemoryBreakerStore)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid_yaml", [False, True])
+async def test_pricing_startup_failure_closes_resources(
+    monkeypatch,
+    tmp_path,
+    invalid_yaml,
+):
+    from unittest.mock import AsyncMock
+
+    from app.pricing import PriceConfigError
+
+    closed = []
+
+    redis_client = SimpleNamespace(
+        aclose=AsyncMock()
+    )
+
+    groq = SimpleNamespace(
+        aclose=AsyncMock()
+    )
+
+    gemini = SimpleNamespace(
+        aclose=AsyncMock()
+    )
+
+    class FakeRedis:
+        @classmethod
+        def from_url(cls, url, **kwargs):
+            return redis_client
+
+    @asynccontextmanager
+    async def fake_db_lifespan(app):
+        try:
+            yield
+        finally:
+            closed.append("database")
+
+    price_file = tmp_path / "prices.yaml"
+
+    if invalid_yaml:
+        price_file.write_text(
+            "models: [invalid",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        main,
+        "db_lifespan",
+        fake_db_lifespan,
+    )
+
+    monkeypatch.setattr(main, "Redis", FakeRedis)
+
+    monkeypatch.setattr(
+        main,
+        "GroqProvider",
+        lambda: groq,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "GeminiProvider",
+        lambda: gemini,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "load_router",
+        lambda providers: SimpleNamespace(
+            models={},
+            groups={},
+        ),
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "redis_url",
+        "redis://localhost:6379/0",
+    )
+
+    monkeypatch.setattr(
+        settings,
+        "prices_path",
+        str(price_file),
+    )
+
+    with pytest.raises(PriceConfigError):
+        async with main.lifespan(FastAPI()):
+            pytest.fail("Startup unexpectedly succeeded")
+
+    redis_client.aclose.assert_awaited_once()
+    groq.aclose.assert_awaited_once()
+    gemini.aclose.assert_awaited_once()
+
+    assert closed == ["database"]

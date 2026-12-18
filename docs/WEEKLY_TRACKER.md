@@ -84,3 +84,93 @@
   - All six usage fields and request ID correlation verified
   - Peer review implementation feedback addressed
   - Streaming usage deferred to Day 3
+
+## Week 3 — Day 2: Person A
+
+**Status:** Implementation and testing completed; PR pending
+
+- [x] Week 3 Day 2 — Person A: Cost calculation
+  - Model pricing YAML configuration
+  - Input and output token-based cost calculation
+  - Pricing configuration validation
+  - Cost response header
+  - Cost logging and request ID correlation
+  - Actual serving model-based fallback cost calculation
+  - Model routing and README updates
+  - Pricing unit and end-to-end tests
+  - Redis lifespan test compatibility
+  - Compilation, linting and whitespace checks passed
+  - Docker startup and readiness verified
+  - Fake Gemini and Groq cost verification completed
+  - Default route cost verification completed
+  - Cross-provider fallback cost verification completed
+  - Normal Docker configuration restored
+  - Full regression suite: 559 passed, 0 failures.
+  - Execution time: 148.02 seconds.
+  - Three existing dependency deprecation warnings.
+  - Python compilation, Pyflakes and Git whitespace checks passed.
+
+### Peer Review Corrections
+
+**Status:** Implementation and regression testing completed; final peer review pending.
+
+- [x] Cached-token metadata preservation
+- [x] Groq and Gemini cached-input pricing
+- [x] Cached and uncached token cost calculation
+- [x] Correct total cost rounding using Decimal
+- [x] Scheduled Gemini pricing effective January 1, 2027
+- [x] Automatic price selection based on UTC date
+- [x] Exception-safe startup resource cleanup using AsyncExitStack
+- [x] Model removal and migration documentation
+- [x] Removed model HTTP 404 verification
+- [x] Invalid cached-token metadata handling
+- [x] Cached-token pricing after provider fallback
+- [x] Structured cost logging
+- [x] Cached-token regression tests
+- [x] Startup failure cleanup regression tests
+- [x] Scheduled pricing end-to-end tests
+- [x] Documentation synchronized
+
+### Verification Results
+
+| Check | Result |
+|---|---|
+| Pricing tests | 51 passed |
+| Token-counting tests | 33 passed |
+| Health integration tests | 9 passed |
+| End-to-end tests | 56 passed |
+| Total focused tests | 149 passed |
+| Additional regression cases | 46 passed |
+| Previous regression baseline | 513 passed |
+| Full regression suite | 559 passed |
+| Failed tests | 0 |
+| Execution time | 207.53 seconds |
+| Dependency deprecation warnings | 3 existing warnings |
+| Python compilation | Passed |
+| Pyflakes | Zero findings |
+
+### Integration with Person B
+
+- [x] Synchronized with main after PR #32 merge
+- [x] Resolved application lifecycle merge conflict
+- [x] Preserved Redis rate limiting and circuit breaker
+- [x] Preserved pricing and token-counting functionality
+- [x] Combined regression suite — 585 passed, 0 failures
+- [x] Git whitespace validation
+
+### Additional Peer Review Corrections
+
+- [x] Gemini response structure validation
+- [x] Normalized malformed responses into HTTP 502
+- [x] Malformed response regression tests
+- [x] Valid response compatibility verification
+- [x] Compilation, linting and whitespace validation
+### Token Usage Consistency — Peer Review Correction
+
+- [x] Reject inconsistent Gemini token counts
+- [x] Normalize invalid usage into HTTP 502 provider_error
+- [x] Preserve valid zero-completion-token responses
+- [x] Add two regression tests
+- [x] Gemini adapter suite — 42 passed
+- [x] Full regression suite — 615 passed, 0 failures
+- [ ] Final peer review and merge

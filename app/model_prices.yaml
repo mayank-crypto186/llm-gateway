@@ -1,0 +1,43 @@
+# Standard paid-tier list prices in USD per million tokens.
+# input: uncached prompt tokens
+# cached_input: provider-reported cached prompt tokens
+# output: completion tokens, including reported thinking tokens
+# scheduled: replacement prices effective from the configured UTC date
+# null: unknown price
+
+currency: USD
+
+models:
+  gemini-3.6-flash:
+    provider: gemini
+    input: 0.75
+    cached_input: 0.075
+    output: 3.75
+    as_of: "2026-12-18"
+    source: "https://aistudio.google.com/docs/pricing"
+    scheduled:
+      - effective_from: "2027-01-01"
+        input: 1.50
+        cached_input: 0.15
+        output: 7.50
+
+  gemini-3.8-flash:
+    provider: gemini
+    input: 0.75
+    cached_input: 0.075
+    output: 3.75
+    as_of: "2026-12-18"
+    source: "https://aistudio.google.com/docs/pricing"
+    scheduled:
+      - effective_from: "2027-01-01"
+        input: 1.50
+        cached_input: 0.15
+        output: 7.50
+
+  openai/gpt-oss-20b:
+    provider: groq
+    input: 0.17
+    cached_input: 0.09
+    output: 0.36
+    as_of: "2026-12-18"
+    source: "https://console.groq.com/docs/model/openai/gpt-oss-20b"
