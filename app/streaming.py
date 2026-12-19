@@ -1,5 +1,7 @@
+
 import json
 import logging
+from dataclasses import dataclass
 from typing import AsyncIterator
 
 import anyio
@@ -10,27 +12,42 @@ from app.breaker import BreakerConfig, CircuitBreakers
 from app.providers.base import Provider, ProviderError
 from app.resilience import call_with_fallback
 from app.router import Target
-from app.schemas import ChatCompletionChunk, ChatCompletionRequest
+from app.schemas import ChatCompletionChunk, ChatCompletionRequest, Usage
+
 
 logger = logging.getLogger("uvicorn.error")
 
 
 class ManagedStreamingResponse(StreamingResponse):
-    def __init__(self, content, *, upstream, **kwargs):
+    def __init__(self, content, *, upstream, on_close=None, **kwargs):
         super().__init__(content, **kwargs)
         self.upstream = upstream
+        self.on_close = on_close
 
     async def __call__(
         self, scope: Scope, receive: Receive, send: Send
     ) -> None:
         try:
             await super().__call__(scope, receive, send)
+
         finally:
             with anyio.CancelScope(shield=True):
                 try:
-                    await self.body_iterator.aclose()
+                    try:
+                        await self.body_iterator.aclose()
+
+                    finally:
+                        await self.upstream.aclose()
+
                 finally:
-                    await self.upstream.aclose()
+                    if self.on_close is not None:
+                        try:
+                            self.on_close()
+
+                        except Exception:
+                            logger.exception(
+                                "stream usage close hook failed"
+                            )
 
 
 def sse(data: str) -> str:
@@ -38,37 +55,88 @@ def sse(data: str) -> str:
     return f"data: {data}\n\n"
 
 
+@dataclass(frozen=True)
+class StreamSummary:
+    """How a stream ended, for usage logging."""
+
+    outcome: str
+    chunks: int
+    text: str
+    usage: Usage | None
+    error_code: str | None
+
+
+def _delta_text(chunk: ChatCompletionChunk) -> str:
+    return "".join(
+        (choice.delta.content or "")
+        for choice in chunk.choices
+    )
+
+
+def _chunk_json(chunk: ChatCompletionChunk) -> str:
+    """Exclude internal usage metadata from client-facing chunks."""
+    return chunk.model_dump_json(
+        exclude_none=True,
+        exclude={"usage"},
+    )
+
+
 async def sse_stream(
     first: ChatCompletionChunk,
     rest: AsyncIterator[ChatCompletionChunk],
     upstream=None,
+    usage_hook=None,
 ):
-    """Send chunks and close the upstream stream.
+    """Send chunks, settle usage and close the upstream stream.
 
-    Exactly one of these ends the stream:
-    - success: all chunks, then `data: [DONE]`
-    - failure: one SSE error event and no `[DONE]`
-    - client disconnect: nothing more is sent
-
-    Close the remaining iterator and guarded upstream stream
-    using cancellation-shielded cleanup.
+    Successful streams end with [DONE].
+    Failed streams emit one structured error event without [DONE].
+    Client disconnections close the upstream without additional events.
     """
+
     outcome = "disconnected"
     chunks = 0
 
+    text_parts: list[str] = []
+    provider_usage: Usage | None = None
+    error_code: str | None = None
+
     try:
-        chunks += 1
-        yield sse(first.model_dump_json(exclude_none=True))
+        if first.usage is not None:
+            provider_usage = first.usage
+
+        if first.choices:
+            chunks += 1
+
+            text_parts.append(
+                _delta_text(first)
+            )
+
+            yield sse(_chunk_json(first))
 
         async for chunk in rest:
+            if chunk.usage is not None:
+                provider_usage = chunk.usage
+
+            # Usage-only chunks are internal accounting metadata.
+            if not chunk.choices:
+                continue
+
             chunks += 1
-            yield sse(chunk.model_dump_json(exclude_none=True))
+
+            text_parts.append(
+                _delta_text(chunk)
+            )
+
+            yield sse(_chunk_json(chunk))
 
         yield sse("[DONE]")
+
         outcome = "completed"
 
     except ProviderError as err:
         outcome = "error"
+        error_code = err.code
 
         logger.warning(
             "stream_failed provider=%s code=%s chunks=%d",
@@ -81,6 +149,7 @@ async def sse_stream(
 
     except Exception:
         outcome = "error"
+        error_code = "stream_internal_error"
 
         logger.exception(
             "stream_failed provider=unknown "
@@ -98,15 +167,34 @@ async def sse_stream(
         yield sse(json.dumps(internal.to_dict()))
 
     finally:
+        if usage_hook is not None:
+            try:
+                usage_hook(
+                    StreamSummary(
+                        outcome=outcome,
+                        chunks=chunks,
+                        text="".join(text_parts),
+                        usage=provider_usage,
+                        error_code=error_code,
+                    )
+                )
+
+            except Exception:
+                logger.exception(
+                    "stream usage hook failed"
+                )
+
         with anyio.CancelScope(shield=True):
             try:
                 await rest.aclose()
+
             finally:
                 if upstream is not None:
                     await upstream.aclose()
 
         logger.info(
-            "SSE stream closed (completed=%s, outcome=%s, chunks=%d)",
+            "SSE stream closed "
+            "(completed=%s, outcome=%s, chunks=%d)",
             outcome == "completed",
             outcome,
             chunks,
@@ -119,6 +207,7 @@ async def stream_response(
     req: ChatCompletionRequest,
     health,
     breaker_store=None,
+    usage_hook=None,
 ) -> StreamingResponse:
 
     breakers = (
@@ -142,7 +231,9 @@ async def stream_response(
 
             async with health.track(target.provider):
                 agen = provider.stream(
-                    req.model_copy(update={"model": target.model})
+                    req.model_copy(
+                        update={"model": target.model}
+                    )
                 )
 
                 try:
@@ -171,6 +262,7 @@ async def stream_response(
                 try:
                     async for chunk in source:
                         yield chunk
+
                 finally:
                     await source.aclose()
 
@@ -182,6 +274,7 @@ async def stream_response(
                 try:
                     async for chunk in source:
                         yield chunk
+
                 finally:
                     await source.aclose()
 
@@ -209,23 +302,74 @@ async def stream_response(
             try:
                 async for chunk in upstream:
                     yield chunk
+
             finally:
                 await upstream.aclose()
 
         return first, tracked_stream(), upstream
 
-    (first, rest, upstream), target, fallbacks = await call_with_fallback(
-        targets,
-        attempt,
-        extra_fallback_codes=frozenset({
-            "stream_truncated",
-            "empty_response",
-        }),
+    (first, rest, upstream), target, fallbacks = (
+        await call_with_fallback(
+            targets,
+            attempt,
+            extra_fallback_codes=frozenset({
+                "stream_truncated",
+                "empty_response",
+            }),
+        )
     )
 
+    usage_reported = False
+
+    def stream_usage_hook(summary: StreamSummary):
+        """Settle usage once using the actual serving target."""
+
+        nonlocal usage_reported
+
+        if usage_hook is None or usage_reported:
+            return
+
+        usage_reported = True
+
+        usage_hook(
+            target,
+            fallbacks,
+            summary,
+        )
+
+    def report_unstarted_stream():
+        """Handle disconnection before the SSE generator starts."""
+
+        if usage_hook is None or usage_reported:
+            return
+
+        stream_usage_hook(
+            StreamSummary(
+                outcome="disconnected",
+                chunks=0,
+                text=_delta_text(first),
+                usage=first.usage,
+                error_code=None,
+            )
+        )
+
     return ManagedStreamingResponse(
-        sse_stream(first, rest, upstream),
+        sse_stream(
+            first,
+            rest,
+            upstream,
+            usage_hook=(
+                stream_usage_hook
+                if usage_hook is not None
+                else None
+            ),
+        ),
         upstream=upstream,
+        on_close=(
+            report_unstarted_stream
+            if usage_hook is not None
+            else None
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

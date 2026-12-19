@@ -318,6 +318,48 @@ def parse_response(
     )
 
 
+def usage_from_metadata(meta) -> Usage | None:
+    """Normalize Gemini stream usage without inventing token counts."""
+    if meta is None:
+        return None
+
+    if not isinstance(meta, dict):
+        raise ValueError("Invalid Gemini usage metadata")
+
+    prompt = meta.get("promptTokenCount", 0)
+    total = meta.get("totalTokenCount", prompt)
+
+    if (
+        type(prompt) is not int
+        or type(total) is not int
+        or prompt < 0
+        or total < prompt
+    ):
+        raise ValueError("Invalid Gemini usage token counts")
+
+    cached = meta.get("cachedContentTokenCount")
+    if cached is not None and (
+        type(cached) is not int
+        or cached < 0
+        or cached > prompt
+    ):
+        raise ValueError("Invalid Gemini cached token count")
+
+    if prompt == 0 and total == 0:
+        return None
+
+    return Usage(
+        prompt_tokens=prompt,
+        completion_tokens=total - prompt,
+        total_tokens=total,
+        prompt_tokens_details=(
+            PromptTokensDetails(cached_tokens=cached)
+            if cached is not None
+            else None
+        ),
+    )
+
+
 class GeminiProvider(Provider):
     name = "gemini"
 
@@ -491,23 +533,19 @@ class GeminiProvider(Provider):
         def make(
             delta: DeltaMessage,
             finish: str | None = None,
+            usage: Usage | None = None,
         ) -> ChatCompletionChunk:
-
             return ChatCompletionChunk(
                 id=chunk_id,
                 created=created,
                 model=req.model,
-                choices=[
-                    StreamChoice(
-                        index=0,
-                        delta=delta,
-                        finish_reason=finish,
-                    )
-                ],
+                choices=[StreamChoice(index=0, delta=delta, finish_reason=finish)],
+                usage=usage,
             )
 
         started = False
         finished = False
+        latest_usage: Usage | None = None
 
         try:
             async with self.client.stream(
@@ -538,6 +576,12 @@ class GeminiProvider(Provider):
                             line[5:].strip()
                         )
 
+                        event_usage = usage_from_metadata(
+                            data.get("usageMetadata")
+                        )
+                        if event_usage is not None:
+                            latest_usage = event_usage
+
                         candidates = (
                             data.get("candidates") or []
                         )
@@ -556,6 +600,17 @@ class GeminiProvider(Provider):
                                     self.name,
                                 )
 
+                            # Usage metadata may arrive separately after the
+                            # finish event. Keep it internal to the gateway.
+                            if finished and event_usage is not None:
+                                yield ChatCompletionChunk(
+                                    id=chunk_id,
+                                    created=created,
+                                    model=req.model,
+                                    choices=[],
+                                    usage=event_usage,
+                                )
+
                             continue
 
                         # Delay the role chunk until actual
@@ -564,10 +619,7 @@ class GeminiProvider(Provider):
                             started = True
 
                             yield make(
-                                DeltaMessage(
-                                    role="assistant",
-                                    content="",
-                                )
+                                DeltaMessage(role="assistant")
                             )
 
                         cand = candidates[0]
@@ -602,6 +654,7 @@ class GeminiProvider(Provider):
                                     reason,
                                     "stop",
                                 ),
+                                usage=latest_usage,
                             )
 
                 finally:

@@ -97,7 +97,7 @@ class ChatCompletionChunk(BaseModel):
     created: int
     model: str
     choices: list[StreamChoice]
-
+    usage: Optional[Usage] = None
 
 # ---------- Errors (standardized further in Week 2) ----------
 class ErrorBody(BaseModel):

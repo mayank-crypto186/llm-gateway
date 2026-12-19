@@ -174,3 +174,51 @@
 - [x] Gemini adapter suite — 42 passed
 - [x] Full regression suite — 615 passed, 0 failures
 - [ ] Final peer review and merge
+
+
+## Week 3 — Day 3: Person A
+
+**Status:** Implementation and verification completed; peer review pending.
+
+### Implementation
+
+- [x] PostgreSQL usage_logs schema
+- [x] Asynchronous usage logging
+- [x] Bounded queue and batched database writes
+- [x] UUID-based idempotent insertion
+- [x] Per-API-key usage attribution
+- [x] Request ID correlation
+- [x] Non-streaming usage and cost persistence
+- [x] Streaming usage settlement
+- [x] Gemini streaming usage metadata
+- [x] Estimated streaming usage fallback
+- [x] Streaming outcome classification
+- [x] Provider failure and unknown-model logging
+- [x] Actual serving provider and model attribution
+- [x] Database write failure handling
+- [x] Exception-safe application lifecycle integration
+- [x] Graceful shutdown queue flushing
+
+### Verification
+
+- [x] Full regression suite — 664 passed, 0 failed
+- [x] Three existing dependency deprecation warnings
+- [x] Day 3 focused suites — 105 tests collected
+- [x] Python compilation and Pyflakes checks
+- [x] Real PostgreSQL usage persistence
+- [x] Successful fake-provider chat and streaming checks
+- [x] Correct non-streaming and streaming cost calculations
+- [x] Request ID and API-key correlation
+- [x] Concurrent verification — 100 requests, 100 records
+- [x] No duplicate records observed
+- [x] Graceful shutdown — 103 written, 0 dropped, 0 lost
+- [x] Controlled PostgreSQL write failure and recovery
+- [x] Temporary database test constraint removed
+
+### Pending
+
+- [ ] Final documentation review
+- [ ] Live provider streaming usage verification
+- [ ] Coordination with Person B's budget implementation
+- [ ] Pull request and peer review
+- [ ] Merge into main

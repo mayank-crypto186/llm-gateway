@@ -664,3 +664,103 @@ Prompt and completion content is excluded from usage and cost logs.
   other additional charges are outside the current calculation.
 - The gateway selects scheduled rates by UTC date at cost calculation time.
 - Streaming token and cost accounting is deferred to Week 3 Day 3.
+
+
+## Week 3 Day 3 — Asynchronous Usage Logging
+
+### PostgreSQL usage records
+
+The gateway persists settled chat usage in the `usage_logs`
+PostgreSQL table.
+
+| Column | Description |
+|---|---|
+| `id` | Unique usage record UUID |
+| `created_at` | UTC record creation timestamp |
+| `key_id` | Authenticated API-key UUID stored as text |
+| `request_id` | Request correlation identifier |
+| `requested_model` | Model or model group requested by the client |
+| `provider` | Serving provider, when known |
+| `model` | Actual serving model, when known |
+| `status` | `ok`, `error` or `disconnected` |
+| `error_code` | Normalized error code, when applicable |
+| `streamed` | Whether the request uses streaming |
+| `fallbacks` | Number of fallback targets skipped |
+| `prompt_tokens` | Input token count |
+| `completion_tokens` | Output token count |
+| `total_tokens` | Total token count |
+| `usage_source` | `provider`, `estimated` or NULL |
+| `cost_usd` | Calculated Decimal cost, or NULL when unknown |
+| `latency_ms` | Request processing duration in milliseconds |
+| `cache_hit` | Gateway response-cache indicator |
+
+Usage records do not contain raw API keys, prompts or
+completion content.
+
+API-key attribution uses `api_keys.id::text`.
+
+### Asynchronous persistence
+
+- Records are queued using a bounded in-memory asyncio queue.
+- A background worker writes records to PostgreSQL in batches.
+- Database writes are not awaited by the chat request handler.
+- Unique record UUIDs and `ON CONFLICT DO NOTHING` prevent
+  duplicate inserts when a write is retried.
+- Database failures are logged without changing the chat
+  response.
+- Invalid records can be isolated from other batch records.
+- Graceful application shutdown attempts to flush pending
+  records before closing the database pool.
+- Usage logging is configurable through `USAGE_LOG_*` settings.
+
+### Request accounting
+
+- Successful authenticated chat requests record settled usage.
+- Normalized provider and model-routing errors are recorded
+  through the existing ProviderError handler.
+- Authentication and request-validation failures occurring
+  before the chat handler are outside usage logging scope.
+- Successful fallback requests are attributed to the actual
+  serving provider and model.
+- Unknown costs remain NULL rather than zero.
+- Request IDs support correlation between HTTP responses,
+  application logs and database records.
+
+### Streaming usage
+
+- Provider-reported streaming usage takes priority when
+  available.
+- Gemini usage metadata can be received with the finish
+  event or in a separate metadata-only event.
+- Missing provider usage is estimated from streamed text.
+- Cached-token usage is preserved for cost calculation when
+  reported by the provider.
+- Internal usage metadata is excluded from client-facing
+  SSE chunks.
+- Completed, failed and disconnected streams are classified
+  separately.
+- Partial-stream usage and calculated costs are estimates
+  rather than authoritative provider charges.
+- Final streaming costs are persisted in PostgreSQL because
+  response headers have already been transmitted.
+
+### Delivery guarantees and limitations
+
+Usage logging provides best-effort delivery.
+
+Records may be lost during process crashes, queue saturation,
+prolonged database failures or shutdown timeouts.
+
+Asynchronous usage records must not be treated as the sole
+source of truth for strict real-time budget enforcement.
+
+Streaming estimates may exclude unreported thinking tokens
+and cache discounts.
+
+The current table does not persist cached-token counts as
+a separate column.
+
+Upstream charges incurred during unsuccessful retry or
+fallback attempts may not be recoverable from settled usage.
+
+No retention policy or table partitioning is implemented yet.

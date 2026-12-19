@@ -38,6 +38,12 @@ class Settings(BaseSettings):
     # Path to the price table YAML. Empty means app/model_prices.yaml.
     prices_path: str = ""
 
+    # Usage logging (Postgres usage_logs, written in the background)
+    usage_log_enabled: bool = True
+    usage_log_queue_size: int = 10000
+    usage_log_batch_size: int = 100
+    usage_log_flush_interval: float = 1.0
+
     # Ignore extra variables from .env
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
