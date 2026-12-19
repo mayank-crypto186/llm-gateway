@@ -455,8 +455,15 @@ first chunk.
 ## Token usage (Week 3 Day 1)
 
 - Provider-reported usage is the source of truth. Groq usage passes through;
-  Gemini usage comes from `usageMetadata`, with completion tokens calculated
-  as total minus prompt tokens, including reported thinking tokens.
+  Gemini input combines `promptTokenCount` and any `toolUsePromptTokenCount`.
+  Completion tokens equal the reported total minus this combined input.
+  If the total is missing, the gateway requires prompt and candidate counts
+  and uses candidates plus any reported thinking tokens for completion.
+  An explicit zero candidate count is valid. Missing prompt data or a missing
+  total and candidate count leaves usage unavailable for that event. Without
+  usable metadata, the gateway estimates usage from text. A total must cover
+  the reported components and match their sum when all four are present.
+  See [Gemini UsageMetadata](https://aistudio.google.com/api-reference/generate-content#UsageMetadata).
 - Provider-reported cached tokens are a subset of prompt tokens, not additional
   tokens. Day 2 preserves Groq's `usage.prompt_tokens_details.cached_tokens`
   and normalizes Gemini's `usageMetadata.cachedContentTokenCount` into the

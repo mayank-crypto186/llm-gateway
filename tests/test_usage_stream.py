@@ -9,7 +9,7 @@ import respx
 
 from app.pricing import build_prices
 from app.providers.base import ProviderError
-from app.providers.gemini import GeminiProvider, usage_from_metadata
+from app.providers.gemini import GeminiProvider, parse_response, usage_from_metadata
 from app.router import Target
 from app.schemas import (
     ChatCompletionChunk,
@@ -202,11 +202,76 @@ async def test_gemini_stream_without_metadata_has_no_usage():
         ({}, None),
         ({"promptTokenCount": 0, "totalTokenCount": 0}, None),
         ({"promptTokenCount": 5, "totalTokenCount": 12}, Usage(prompt_tokens=5, completion_tokens=7, total_tokens=12)),
-        ({"promptTokenCount": 5}, Usage(prompt_tokens=5, completion_tokens=0, total_tokens=5)),
+        ({"promptTokenCount": 5}, None),
+        ({"candidatesTokenCount": 2}, None),
+        ({"totalTokenCount": 7}, None),
+        ({"promptTokenCount": 5, "candidatesTokenCount": 2}, Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7)),
+        ({"promptTokenCount": 5, "candidatesTokenCount": 0}, Usage(prompt_tokens=5, completion_tokens=0, total_tokens=5)),
     ],
 )
 def test_usage_from_metadata(meta, expected):
     assert usage_from_metadata(meta) == expected
+
+
+@pytest.mark.parametrize("explicit_total", [False, True])
+def test_gemini_usage_breakdown(explicit_total):
+    meta = dict(promptTokenCount=5, cachedContentTokenCount=2, candidatesTokenCount=3,
+                thoughtsTokenCount=4, toolUsePromptTokenCount=1)
+    if explicit_total:
+        meta["totalTokenCount"] = 13
+    usage = usage_from_metadata(meta)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (6, 7, 13)
+    assert usage.prompt_tokens_details.cached_tokens == 2
+    assert parse_response(final_event(usageMetadata=meta), "gem-x").usage == usage
+
+
+@pytest.mark.parametrize("fields", [
+    {"promptTokenCount": True}, {"candidatesTokenCount": False},
+    {"candidatesTokenCount": -1}, {"candidatesTokenCount": 1.5},
+    {"candidatesTokenCount": None}, {"totalTokenCount": "7"},
+    {"thoughtsTokenCount": -1}, {"toolUsePromptTokenCount": True},
+    {"cachedContentTokenCount": 6}, {"totalTokenCount": 6},
+    {"totalTokenCount": 7, "thoughtsTokenCount": 1},
+    {"totalTokenCount": 9, "thoughtsTokenCount": 1, "toolUsePromptTokenCount": 0},
+])
+def test_invalid_gemini_usage(fields):
+    meta = {"promptTokenCount": 5, "candidatesTokenCount": 2, **fields}
+    with pytest.raises(ValueError):
+        usage_from_metadata(meta)
+    with pytest.raises(ProviderError) as error:
+        parse_response(final_event(usageMetadata=meta), "gem-x")
+    assert error.value.status_code == 502
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("candidates,source", [(3, "provider"), (None, "estimated")])
+async def test_gemini_usage_after_finish_without_total(candidates, source):
+    meta = {"promptTokenCount": 5}
+    if candidates is not None:
+        meta["candidatesTokenCount"] = candidates
+    respx.route(method="POST", path=GEMINI_STREAM_PATH).mock(
+        return_value=httpx.Response(
+            200, content=sse_body(TEXT_EVENT, final_event(), {"usageMetadata": meta}),
+            headers=SSE_HEADERS,
+        )
+    )
+    provider = GeminiProvider(api_key="k", base_url=GEMINI_BASE)
+    try:
+        stream = provider.stream(stream_req())
+        hook, recorder, _ = make_hook()
+        events = [event async for event in sse_stream(
+            await anext(stream), stream, usage_hook=lambda summary: hook(TARGET, 0, summary)
+        )]
+    finally:
+        await provider.aclose()
+    assert events[-1] == "data: [DONE]\n\n"
+    assert all('"usage"' not in event for event in events)
+    (record,) = recorder.records
+    assert record.usage_source == source
+    assert record.completion_tokens > 0
+    if candidates is not None:
+        assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (5, 3, 8)
 
 
 # ---------- the hook that writes the record ----------

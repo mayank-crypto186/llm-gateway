@@ -258,45 +258,13 @@ def parse_response(
         "stop",
     )
 
-    # Preserve existing defaults for missing usage metadata.
     meta = data.get("usageMetadata", {})
-
-    if not isinstance(meta, dict):
+    if meta is None:
         raise _invalid_completion_response()
-
-    prompt_tokens = meta.get("promptTokenCount", 0)
-
-    total_tokens = meta.get(
-        "totalTokenCount",
-        prompt_tokens,
-    )
-
-    # Reject malformed counts, including bools and non-integers.
-    if (
-        type(prompt_tokens) is not int
-        or type(total_tokens) is not int
-        or prompt_tokens < 0
-        or total_tokens < 0
-        or total_tokens < prompt_tokens
-    ):
-        raise _invalid_completion_response()
-
-    # Cached input tokens are included in promptTokenCount.
-    cached_tokens = meta.get("cachedContentTokenCount")
-
-    if cached_tokens is not None:
-        if (
-            type(cached_tokens) is not int
-            or cached_tokens < 0
-            or cached_tokens > prompt_tokens
-        ):
-            raise _invalid_completion_response()
-
-    details = (
-        PromptTokensDetails(cached_tokens=cached_tokens)
-        if cached_tokens is not None
-        else None
-    )
+    try:
+        usage = usage_from_metadata(meta)
+    except ValueError as exc:
+        raise _invalid_completion_response() from exc
 
     return ChatCompletionResponse(
         id=f"chatcmpl-{uuid.uuid4().hex}",
@@ -309,54 +277,56 @@ def parse_response(
                 finish_reason=finish,
             )
         ],
-        usage=Usage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=total_tokens - prompt_tokens,
-            total_tokens=total_tokens,
-            prompt_tokens_details=details,
-        ),
+        usage=usage or Usage(),
     )
 
 
 def usage_from_metadata(meta) -> Usage | None:
-    """Normalize Gemini stream usage without inventing token counts."""
+    """Return usable Gemini counts, or None to request text estimation."""
     if meta is None:
         return None
 
     if not isinstance(meta, dict):
         raise ValueError("Invalid Gemini usage metadata")
 
-    for field in ("candidatesTokenCount", "thoughtsTokenCount"):
+    for field in (
+        "promptTokenCount", "totalTokenCount", "candidatesTokenCount",
+        "thoughtsTokenCount", "toolUsePromptTokenCount", "cachedContentTokenCount",
+    ):
         if field in meta and (
             type(meta[field]) is not int or meta[field] < 0
         ):
             raise ValueError("Invalid Gemini usage token counts")
 
-    prompt = meta.get("promptTokenCount", 0)
-    total = meta.get("totalTokenCount", prompt)
-
-    if (
-        type(prompt) is not int
-        or type(total) is not int
-        or prompt < 0
-        or total < prompt
-    ):
-        raise ValueError("Invalid Gemini usage token counts")
-
+    prompt = meta.get("promptTokenCount")
+    total = meta.get("totalTokenCount")
     cached = meta.get("cachedContentTokenCount")
-    if cached is not None and (
-        type(cached) is not int
-        or cached < 0
-        or cached > prompt
-    ):
+    if cached is not None and cached > (prompt or 0):
         raise ValueError("Invalid Gemini cached token count")
+
+    # Cached tokens already belong to the prompt. A reported total may
+    # include thinking tokens even when the breakdown omits them.
+    candidates = meta.get("candidatesTokenCount")
+    # Tool-use prompts are additional input, separate from the cached prompt.
+    input_tokens = (prompt or 0) + meta.get("toolUsePromptTokenCount", 0)
+    subtotal = input_tokens + (candidates or 0) + meta.get("thoughtsTokenCount", 0)
+    complete = (prompt is not None and candidates is not None
+                and "thoughtsTokenCount" in meta and "toolUsePromptTokenCount" in meta)
+    if total is not None and (total < subtotal or (complete and total != subtotal)):
+        raise ValueError("Inconsistent Gemini usage token counts")
+    if prompt is None:
+        return None
+    if total is None:
+        if candidates is None:
+            return None
+        total = subtotal
 
     if prompt == 0 and total == 0:
         return None
 
     return Usage(
-        prompt_tokens=prompt,
-        completion_tokens=total - prompt,
+        prompt_tokens=input_tokens,
+        completion_tokens=total - input_tokens,
         total_tokens=total,
         prompt_tokens_details=(
             PromptTokensDetails(cached_tokens=cached)
