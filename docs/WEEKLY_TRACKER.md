@@ -218,4 +218,18 @@
 - [x] Docker combined accounting verification
 - [x] Streaming and non-streaming usage persistence verified
 - [x] Redis non-streaming settlement verified
-- [ ] Final peer review and merge
+- [x] Final peer review and merge
+
+### Person A — Admin API
+
+- [x] Separate administrator authentication
+- [x] Disabled-by-default admin API
+- [x] API key creation endpoint
+- [x] Paginated key listing
+- [x] Key inspection and usage analytics
+- [x] Idempotent key revocation
+- [x] Existing PostgreSQL schema compatibility
+- [x] Administrative privilege separation
+- [x] Real PostgreSQL integration test
+- [x] Live Docker verification
+- [x] Raw key leakage check

@@ -40,6 +40,11 @@ class Settings(BaseSettings):
     # Path to the price table YAML. Empty means app/model_prices.yaml.
     prices_path: str = ""
 
+    # Admin API (create, list, inspect and revoke gateway keys). Empty disables it.
+    # Must be at least 32 characters. Generate one with:
+    #   python -c "import secrets; print(secrets.token_urlsafe(32))"
+    admin_token: str = ""
+
     # Usage logging (Postgres usage_logs, written in the background)
     usage_log_enabled: bool = True
     usage_log_queue_size: int = Field(default=10000, gt=0)

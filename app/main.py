@@ -29,6 +29,7 @@ from app.routes_models import router as models_router
 from app.routes_status import router as status_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 from app.streaming import stream_response
+from app.admin import register_admin, setup_admin
 from app.tokens import apply_usage, start_encoder_loading
 from app.usage_log import (
     UsageContext,
@@ -138,6 +139,7 @@ async def lifespan(app: FastAPI):
         )
 
         await start_usage_logging(app)
+        setup_admin(app)
 
         # Initialize token estimation in the background.
         start_encoder_loading()
@@ -163,6 +165,7 @@ register_error_handlers(app)
 
 app.include_router(models_router)
 app.include_router(status_router)
+register_admin(app)
 
 
 @app.exception_handler(ProviderError)
