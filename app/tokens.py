@@ -189,7 +189,15 @@ def resolve_usage(
     provider_usage: Usage | None,
     messages,
     completion: str,
+    *,
+    completion_bytes: int | None = None,
 ) -> TokenUsage:
+    """Settle reported usage or estimate from text/full-stream bytes.
+
+    completion_bytes is supplied only if a streaming text buffer overflowed.
+    The byte heuristic counts the entire response, not just the retained prefix.
+    Reported provider usage always takes priority.
+    """
 
     if provider_usage_reported(provider_usage):
         prompt = provider_usage.prompt_tokens
@@ -215,7 +223,12 @@ def resolve_usage(
         )
 
     prompt = estimate_prompt_tokens(messages)
-    completion_tokens = count_text_tokens(completion)
+    if completion_bytes is None:
+        completion_tokens = count_text_tokens(completion)
+    else:
+        if type(completion_bytes) is not int or completion_bytes < 0:
+            raise ValueError("completion_bytes must be a nonnegative integer")
+        completion_tokens = (completion_bytes + 3) // 4
 
     return TokenUsage(
         prompt,

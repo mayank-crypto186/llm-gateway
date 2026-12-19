@@ -1,7 +1,9 @@
 import asyncio
 import json
 import time
+import types
 from contextlib import asynccontextmanager
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -57,6 +59,15 @@ E2E_PRICES = {
 }
 
 # ---------- app/client setup ----------
+class RecordingUsageLogger:
+    def __init__(self):
+        self.records = []
+
+    def log(self, record):
+        self.records.append(record)
+        return True
+
+
 @asynccontextmanager
 async def make_client(authenticated: bool):
     """Run the real app in-process, with providers pointed at mocked upstreams.
@@ -78,10 +89,11 @@ async def make_client(authenticated: bool):
 
     app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
     app.state.prices = build_prices(E2E_PRICES, {"groq", "gemini"})
+    app.state.usage_logger = RecordingUsageLogger()
     app.state.breaker_store = InMemoryBreakerStore()
 
     if authenticated:
-        app.dependency_overrides[require_api_key] = lambda: object()
+        app.dependency_overrides[require_api_key] = lambda: types.SimpleNamespace(id="key-e2e")
 
     try:
         transport = httpx.ASGITransport(app=app)
@@ -91,6 +103,7 @@ async def make_client(authenticated: bool):
             yield client
 
     finally:
+        app.state.usage_logger = None
         app.dependency_overrides.clear()
         for provider in app.state.providers.values():
             await provider.aclose()
@@ -1462,3 +1475,198 @@ async def test_scheduled_gemini_price_change_end_to_end(
     )
 
     assert route.call_count == 2
+
+
+# ---------- usage logging ----------
+def logged():
+    return app.state.usage_logger.records
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_successful_request_logs_one_usage_record(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    (record,) = logged()
+    assert (record.key_id, record.requested_model) == ("key-e2e", "gemini-e2e")
+    assert (record.provider, record.model, record.status) == ("gemini", "gemini-e2e", "ok")
+    assert (record.streamed, record.fallbacks, record.error_code) == (False, 0, None)
+    assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (5, 2, 7)
+    assert record.usage_source == "provider"
+    assert record.cost_usd == Decimal("0.000013")  # 5 * 1.0 / 1e6 + 2 * 4.0 / 1e6
+    assert record.latency_ms >= 0
+    assert record.request_id == resp.headers["x-request-id"]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_fallback_is_logged_with_the_provider_that_answered(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "e2e-chain", "messages": messages()}
+    )
+    assert resp.status_code == 200
+    (record,) = logged()
+    assert (record.requested_model, record.provider, record.model) == (
+        "e2e-chain",
+        "groq",
+        "llama-e2e",
+    )
+    assert (record.status, record.fallbacks) == ("ok", 1)
+    assert record.cost_usd == Decimal("0.000005")  # 4 * 0.5 / 1e6 + 3 * 1.0 / 1e6
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_provider_failure_is_logged_as_an_error(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 502
+    (record,) = logged()
+    assert (record.status, record.error_code, record.provider) == ("error", "provider_error", "gemini")
+    assert (record.prompt_tokens, record.completion_tokens) == (0, 0)
+    assert (record.usage_source, record.cost_usd) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_model_is_logged_as_an_error(client):
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "no-such-model", "messages": messages()}
+    )
+    assert resp.status_code == 404
+    (record,) = logged()
+    assert (record.status, record.error_code) == ("error", "model_not_found")
+    assert (record.requested_model, record.provider) == ("no-such-model", None)
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_message_role_is_logged_as_an_error(client):
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": [{"role": "tool", "content": "x"}]},
+    )
+    assert resp.status_code == 400
+    (record,) = logged()
+    assert (record.status, record.error_code) == ("error", "unsupported_message_role")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_stream_logs_the_providers_usage_and_never_sends_it(client):
+    final = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": "lo"}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 6,
+                "candidatesTokenCount": 8,
+                "totalTokenCount": 40,
+            },
+        }
+    )
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(
+            200, content=sse_body(gemini_event("Hel"), final), headers=SSE_HEADERS
+        )
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    assert stream_text(parse_sse(resp.text)) == "Hello"
+    assert '"usage"' not in resp.text
+    (record,) = logged()
+    assert (record.status, record.streamed, record.usage_source) == ("ok", True, "provider")
+    assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (6, 34, 40)
+    assert record.cost_usd == Decimal("0.000142")  # 6 * 1.0 / 1e6 + 34 * 4.0 / 1e6
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_stream_without_provider_usage_is_estimated(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(
+            200,
+            content=sse_body(gemini_event("Hel"), gemini_event("lo", "STOP")),
+            headers=SSE_HEADERS,
+        )
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages("hi"), "stream": True},
+    )
+    assert resp.status_code == 200
+    (record,) = logged()
+    assert (record.status, record.usage_source) == ("ok", "estimated")
+    # heuristic: prompt 3 + 1 + 1 + 3 = 8; "Hello" is 5 bytes -> 2 tokens
+    assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (8, 2, 10)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_stream_cut_mid_way_is_logged_as_an_error_with_partial_usage(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(
+            200, content=sse_body(gemini_event("Hel")), headers=SSE_HEADERS
+        )
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 200
+    (record,) = logged()
+    assert (record.status, record.error_code, record.streamed) == ("error", "stream_truncated", True)
+    assert record.usage_source == "estimated"
+    assert record.completion_tokens == 1  # "Hel" is 3 bytes
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_stream_that_fails_before_the_first_chunk_is_logged_once(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={"model": "gemini-e2e", "messages": messages(), "stream": True},
+    )
+    assert resp.status_code == 502
+    (record,) = logged()
+    assert (record.status, record.streamed, record.error_code) == ("error", True, "provider_error")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_failing_usage_logger_never_breaks_a_request(client):
+    class Broken:
+        def log(self, record):
+            raise RuntimeError("logger exploded")
+
+    app.state.usage_logger = Broken()
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body())
+    )
+    resp = await client.post(
+        "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
+    )
+    assert resp.status_code == 200

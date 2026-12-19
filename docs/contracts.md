@@ -32,17 +32,21 @@ or concurrent requests can overshoot a soft limit. Multiple requests can
 all pass against the same balance. An estimate only checks projected spend.
 There are no reservations or refunds.
 
-For non-streaming responses, make one settlement attempt for the final serving model's
-known cost after retries and fallback, including costs based on estimated
-usage. This does not guarantee durable exactly-once accounting.
-Unknown prices retain the pricing
-warning and successful response without a spend write. The recording time
-determines the UTC period. Counters expire after 2 and 40 days respectively.
+For non-streaming responses, make one settlement attempt for the final serving
+model's known cost after retries and fallback, including costs based on
+estimated usage. Settlement is independent of asynchronous PostgreSQL usage
+logging and uses the same calculated Decimal cost as the response header and
+usage record when those are available. This does not guarantee durable
+exactly-once accounting. Unknown prices retain the pricing warning and
+successful response without a spend write. The recording time determines the
+UTC period. Counters expire after 2 and 40 days respectively.
 
 Streaming checks previously recorded spend before opening the provider stream.
-The gateway does not yet add the current stream's cost to Redis. Repeated streams
-can therefore exceed a budget without increasing either counter. Person A's
-separate streaming token and cost logging work does not settle spend in Redis.
+Streaming usage and cost are recorded asynchronously in PostgreSQL when usage
+logging is available. The gateway does not yet add the current stream's cost to
+Redis. Repeated streams can therefore exceed a budget without increasing either
+counter. PostgreSQL streaming usage logging is not Redis spend settlement;
+streaming settlement remains a pending integration task.
 
 Redis connectivity failures allow requests by default. With
 `BUDGET_FAIL_OPEN=false`, startup requires a nonempty `REDIS_URL`. Connectivity
@@ -224,9 +228,9 @@ the breaker state enum.
 The CLI rejects negative, non-finite or out-of-range limits and amounts
 that would require rounding to fit the column.
 
-Planned only (`usage_logs` is not created by the current schema): id, key_id,
-request_id, model, provider, prompt_tokens, completion_tokens, cost,
-latency_ms, cache_hit, status, created_at.
+`usage_logs`: the usage-logging implementation persists settled chat usage in
+PostgreSQL. The complete column list and delivery guarantees are documented in
+[Week 3 Day 3 — Asynchronous Usage Logging](#week-3-day-3--asynchronous-usage-logging).
 
 ## Provider error normalization
 
@@ -451,8 +455,15 @@ first chunk.
 ## Token usage (Week 3 Day 1)
 
 - Provider-reported usage is the source of truth. Groq usage passes through;
-  Gemini usage comes from `usageMetadata`, with completion tokens calculated
-  as total minus prompt tokens, including reported thinking tokens.
+  Gemini input combines `promptTokenCount` and any `toolUsePromptTokenCount`.
+  Completion tokens equal the reported total minus this combined input.
+  If the total is missing, the gateway requires prompt and candidate counts
+  and uses candidates plus any reported thinking tokens for completion.
+  An explicit zero candidate count is valid. Missing prompt data or a missing
+  total and candidate count leaves usage unavailable for that event. Without
+  usable metadata, the gateway estimates usage from text. A total must cover
+  the reported components and match their sum when all four are present.
+  See [Gemini UsageMetadata](https://aistudio.google.com/api-reference/generate-content#UsageMetadata).
 - Provider-reported cached tokens are a subset of prompt tokens, not additional
   tokens. Day 2 preserves Groq's `usage.prompt_tokens_details.cached_tokens`
   and normalizes Gemini's `usageMetadata.cachedContentTokenCount` into the
@@ -504,7 +515,10 @@ first chunk.
 
   Token counts match the settled response usage. Logs never contain prompt
   or completion content.
-- Streaming token and cost accounting remains deferred pending coordination between the streaming and budget implementations.
+- Streaming usage and cost accounting is implemented for the asynchronous
+  PostgreSQL usage records described in Week 3 Day 3. Redis budget pre-checks
+  also apply to streaming requests, but streaming spend is not yet settled
+  in Redis.
 
 ### Measured Token Estimation Comparison
 
@@ -728,4 +742,119 @@ Prompt and completion content is excluded from usage and cost logs.
 - Cache storage fees, grounding, tooling, alternate service tiers and
   other additional charges are outside the current calculation.
 - The gateway selects scheduled rates by UTC date at cost calculation time.
-- Streaming token and cost accounting remains deferred pending coordination between the streaming and budget implementations.
+- Streaming usage and cost are calculated for asynchronous PostgreSQL usage
+  records. The normal non-streaming cost header is not available for the final
+  stream cost because HTTP headers have already been sent. Redis settlement of
+  streaming cost remains deferred.
+
+
+## Week 3 Day 3 — Asynchronous Usage Logging
+
+### PostgreSQL usage records
+
+The gateway persists settled chat usage in the `usage_logs`
+PostgreSQL table.
+
+| Column | Description |
+|---|---|
+| `id` | Unique usage record UUID |
+| `created_at` | UTC record creation timestamp |
+| `key_id` | Authenticated API-key UUID stored as text |
+| `request_id` | Request correlation identifier |
+| `requested_model` | Model or model group requested by the client |
+| `provider` | Serving provider, when known |
+| `model` | Actual serving model, when known |
+| `status` | `ok`, `error` or `disconnected` |
+| `error_code` | Normalized error code, when applicable |
+| `streamed` | Whether the request uses streaming |
+| `fallbacks` | Number of fallback targets skipped |
+| `prompt_tokens` | Input token count |
+| `completion_tokens` | Output token count |
+| `total_tokens` | Total token count |
+| `usage_source` | `provider`, `estimated` or NULL |
+| `cost_usd` | Calculated Decimal cost, or NULL when unknown |
+| `latency_ms` | Request processing duration in milliseconds |
+| `cache_hit` | Gateway response-cache indicator |
+
+Usage records do not contain raw API keys, prompts or
+completion content.
+
+API-key attribution uses `api_keys.id::text`.
+
+### Asynchronous persistence
+
+- Records are queued using a bounded in-memory asyncio queue.
+- A background worker writes records to PostgreSQL in batches.
+- Database writes are not awaited by the chat request handler.
+- Unique record UUIDs and `ON CONFLICT DO NOTHING` prevent
+  duplicate inserts when a write is retried.
+- Database failures are logged without changing the chat
+  response.
+- Invalid records can be isolated from other batch records.
+- Graceful application shutdown attempts to flush pending
+  records before closing the database pool.
+- Usage logging is configurable through `USAGE_LOG_*` settings.
+
+### Request accounting
+
+- Successful authenticated chat requests record settled usage.
+- Normalized provider and model-routing errors are recorded
+  through the existing ProviderError handler.
+- Authentication and request-validation failures occurring
+  before the chat handler are outside usage logging scope.
+- Budget pre-check rejections (`budget_exceeded` and
+  `budget_unavailable`) are returned before any provider call.
+  These GatewayError responses are outside the current usage-record path.
+- Successful fallback requests are attributed to the actual
+  serving provider and model.
+- Unknown costs remain NULL rather than zero.
+- Request IDs support correlation between HTTP responses,
+  application logs and database records.
+
+### Streaming usage
+
+- Provider-reported streaming usage takes priority when
+  available.
+- Gemini usage metadata can be received with the finish
+  event or in a separate metadata-only event.
+- Missing provider usage is estimated from streamed text.
+- Cached-token usage is preserved for cost calculation when
+  reported by the provider.
+- Internal usage metadata is excluded from client-facing
+  SSE chunks.
+- Completed, failed and disconnected streams are classified
+  separately.
+- Partial-stream usage and calculated costs are estimates
+  rather than authoritative provider charges.
+- Final streaming costs are queued for best-effort PostgreSQL
+  persistence because response headers have already been
+  transmitted. Unknown costs remain NULL.
+- Streaming budget checks occur before the upstream stream is opened.
+  The completed or partial stream's cost is not yet settled in Redis.
+
+### Delivery guarantees and limitations
+
+Usage logging provides best-effort delivery.
+
+Records may be lost during process crashes, queue saturation,
+prolonged database failures or shutdown timeouts.
+
+Asynchronous usage records must not be treated as the sole
+source of truth for strict real-time budget enforcement.
+
+Non-streaming Redis settlement and asynchronous usage persistence are
+independent, best-effort accounting paths. There is no durable cross-store
+reconciliation, and the Redis spend counter does not yet include streaming
+charges. Soft-limit overshoot, ambiguous or missed settlements and upstream
+charges not reflected in settled usage remain possible.
+
+Streaming estimates may exclude unreported thinking tokens
+and cache discounts.
+
+The current table does not persist cached-token counts as
+a separate column.
+
+Upstream charges incurred during unsuccessful retry or
+fallback attempts may not be recoverable from settled usage.
+
+No retention policy or table partitioning is implemented yet.

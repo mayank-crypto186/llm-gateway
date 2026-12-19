@@ -1,5 +1,6 @@
 import logging
 import math
+import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, Response
@@ -29,6 +30,16 @@ from app.routes_status import router as status_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 from app.streaming import stream_response
 from app.tokens import apply_usage, start_encoder_loading
+from app.usage_log import (
+    UsageContext,
+    build_record,
+    current_request_id,
+    log_error_usage,
+    make_stream_usage_hook,
+    start_usage_logging,
+    stop_usage_logging,
+    submit,
+)
 
 
 @asynccontextmanager
@@ -37,6 +48,7 @@ async def lifespan(app: FastAPI):
         app.state.budget_tracker = None
         app.state.rate_limiter = None
         app.state.breaker_store = None
+        app.state.usage_logger = None
 
         # An absent Redis attribute denotes an unconfigured client.
         if hasattr(app.state, "redis"):
@@ -117,6 +129,16 @@ async def lifespan(app: FastAPI):
             app.state.router,
         )
 
+        # Register usage logger cleanup before initialization.
+        # AsyncExitStack executes callbacks in reverse registration order,
+        # so usage records are flushed before the database pool closes.
+        cleanup.push_async_callback(
+            stop_usage_logging,
+            app,
+        )
+
+        await start_usage_logging(app)
+
         # Initialize token estimation in the background.
         start_encoder_loading()
 
@@ -128,6 +150,7 @@ app = FastAPI(
     version="0.2.0",
     lifespan=lifespan,
 )
+
 
 app.state.health = HealthTracker()
 
@@ -144,6 +167,9 @@ app.include_router(status_router)
 
 @app.exception_handler(ProviderError)
 async def provider_error_handler(request: Request, exc: ProviderError):
+    # Record failed chat requests without changing their error response.
+    log_error_usage(request, exc)
+
     headers = {}
 
     if exc.code == "provider_circuit_open" and exc.retry_after is not None:
@@ -171,19 +197,37 @@ async def chat_completions(
     req: ChatCompletionRequest,
     request: Request,
     response: Response,
-    key: ApiKey = Depends(require_api_key),
+    api_key: ApiKey = Depends(require_api_key),
 ):
+    # Create a usage context only when usage logging is available.
+    # This also preserves compatibility with test apps that bypass lifespan.
+    ctx = None
+
+    if getattr(request.app.state, "usage_logger", None) is not None:
+        ctx = UsageContext(
+            key_id=str(api_key.id),
+            requested_model=req.model,
+            started=time.monotonic(),
+            request_id=current_request_id(),
+            streamed=req.stream,
+        )
+
+        request.state.usage_ctx = ctx
+
     providers = request.app.state.providers
     targets = request.app.state.router.resolve(req.model)
 
+    # Check the authenticated key's budget before either chat path.
     budget = getattr(request.app.state, "budget_tracker", None)
+    daily_limit = getattr(api_key, "daily_budget_usd", None)
+    monthly_limit = getattr(api_key, "monthly_budget_usd", None)
     decision = None
+
     if budget is None:
-        decision = zero_budget_decision(
-            getattr(key, "daily_budget_usd", None), getattr(key, "monthly_budget_usd", None)
-        )
-    elif key.daily_budget_usd is not None or key.monthly_budget_usd is not None:
-        decision = await budget.check(key.id, key.daily_budget_usd, key.monthly_budget_usd)
+        decision = zero_budget_decision(daily_limit, monthly_limit)
+    elif daily_limit is not None or monthly_limit is not None:
+        decision = await budget.check(api_key.id, daily_limit, monthly_limit)
+
     if decision is not None and not decision.allowed:
         unavailable = decision.reason == "unavailable"
         raise GatewayError(
@@ -208,12 +252,23 @@ async def chat_completions(
                 "breaker_store",
                 None,
             ),
+            usage_hook=(
+                make_stream_usage_hook(
+                    request,
+                    ctx,
+                    req.messages,
+                )
+                if ctx is not None
+                else None
+            ),
         )
 
     async def tracked_chat(target):
         async with request.app.state.health.track(target.provider):
             return await providers[target.provider].chat(
-                req.model_copy(update={"model": target.model})
+                req.model_copy(
+                    update={"model": target.model}
+                )
             )
 
     result, target, fallbacks = await call_with_fallback(
@@ -241,7 +296,13 @@ async def chat_completions(
     response.headers["X-Gateway-Usage-Source"] = usage.source
 
     # Calculate cost using the actual serving provider and model.
-    prices = getattr(request.app.state, "prices", None)
+    cost_amount = None
+
+    prices = getattr(
+        request.app.state,
+        "prices",
+        None,
+    )
 
     if prices is not None:
         cost = calculate_cost(
@@ -252,11 +313,40 @@ async def chat_completions(
         )
 
         if cost.priced and cost.amount is not None:
+            cost_amount = cost.amount
             response.headers["X-Gateway-Cost-USD"] = format_usd(
-                cost.amount
+                cost_amount
             )
-            # Settle only the selected response, outside retries and fallback.
+
+            # Settle the final serving model once, independently of usage logging.
             if budget is not None:
-                await budget.record(key.id, cost.amount)
+                await budget.record(api_key.id, cost_amount)
+
+    # Queue the settled usage without waiting for a database write.
+    if ctx is not None:
+        try:
+            record = build_record(
+                ctx,
+                status="ok",
+                provider=target.provider,
+                model=target.model,
+                fallbacks=fallbacks,
+                usage=usage,
+                cost=cost_amount,
+            )
+
+            submit(
+                request.app.state,
+                ctx,
+                record,
+            )
+
+        except Exception as exc:
+            logging.getLogger("gateway.usage").error(
+                "usage_record_submission_failed",
+                extra={
+                    "error_type": type(exc).__name__,
+                },
+            )
 
     return result

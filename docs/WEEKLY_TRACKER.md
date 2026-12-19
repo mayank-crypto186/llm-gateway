@@ -174,3 +174,48 @@
 - [x] Gemini adapter suite — 42 passed
 - [x] Full regression suite — 615 passed, 0 failures
 - [ ] Final peer review and merge
+
+
+## Week 3 — Day 3: Person A
+
+**Status:** Implementation and verification completed; peer review pending.
+
+### Implementation
+
+- [x] PostgreSQL usage_logs schema
+- [x] Asynchronous usage logging
+- [x] Bounded queue and batched database writes
+- [x] UUID-based idempotent insertion
+- [x] Per-API-key usage attribution
+- [x] Request ID correlation
+- [x] Non-streaming usage and cost persistence
+- [x] Streaming usage settlement
+- [x] Gemini streaming usage metadata
+- [x] Estimated streaming usage fallback
+- [x] Streaming outcome classification
+- [x] Provider failure and unknown-model logging
+- [x] Actual serving provider and model attribution
+- [x] Database write failure handling
+- [x] Exception-safe application lifecycle integration
+- [x] Graceful shutdown queue flushing
+
+### Peer Review Corrections
+
+- [x] Bounded streaming memory accounting
+- [x] Full-response token estimation after buffer overflow
+- [x] Positive usage logging configuration validation
+- [x] Usage schema and record token validation
+- [x] PostgreSQL non-negative token constraints
+- [x] Combined Redis budget and PostgreSQL usage tests
+- [x] Gemini metadata-only and malformed metadata tests
+- [x] Disconnect and unstarted stream regression tests
+- [x] Added 74 new regression test cases
+- [x] Full regression suite: 871 passed, 0 failures
+- [x] Compilation, linting and whitespace checks passed
+- [x] PostgreSQL constraint installation verified
+- [x] Negative token insertion rejected
+- [x] Existing records preserved; zero invalid legacy records
+- [x] Docker combined accounting verification
+- [x] Streaming and non-streaming usage persistence verified
+- [x] Redis non-streaming settlement verified
+- [ ] Final peer review and merge

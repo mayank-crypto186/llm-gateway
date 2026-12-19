@@ -479,3 +479,172 @@ the scope of this integration.
 - Preserve valid zero-completion-token responses.
 - Added two regression tests.
 - Gemini adapter suite: 42 passed, 0 failures.
+
+
+## Week 3 Day 3 — Asynchronous Usage Logging
+
+### Design Decisions
+
+| Decision | Rationale |
+|---|---|
+| PostgreSQL usage records | Persistent per-key accounting and historical cost analysis. |
+| Bounded asynchronous queue | Decouples database writes from the HTTP response path. |
+| Batched background writes | Reduces database round trips. |
+| Configurable queue and batch sizes | Supports future performance tuning. |
+| UUID-based idempotent insertion | Prevents duplicate records during write retries. |
+| Best-effort persistence | Prevents accounting failures from breaking gateway requests. |
+| Nullable costs | Prevents unknown spend from being represented as zero. |
+| Actual serving provider and model | Preserves correct fallback cost attribution. |
+| Request ID correlation | Connects HTTP responses, logs and database records. |
+| Streaming usage settlement | Records usage and stream outcomes after termination. |
+| Provider-reported streaming metadata | Preserves authoritative token counts when available. |
+| Estimated usage fallback | Supports providers that omit streaming usage metadata. |
+| AsyncExitStack lifecycle integration | Flushes pending usage records before database shutdown. |
+| Explicit limitations | Prevents asynchronous logging from being mistaken for strict budget enforcement. |
+
+### Regression Verification
+
+- Full regression suite: 664 passed, 0 failed.
+- Execution time: 187.26 seconds.
+- Three existing dependency deprecation warnings.
+- Day 3 focused suites: 105 tests collected.
+- Python compilation passed.
+- Pyflakes checks passed.
+- No nested test definitions detected.
+
+### Real PostgreSQL Verification
+
+Docker-based verification was completed on 2026-12-19.
+
+| Scenario | Result |
+|---|---|
+| PostgreSQL usage table initialization | Passed |
+| Per-key usage attribution | Passed |
+| Request ID correlation | Passed |
+| Successful non-streaming usage | Passed |
+| Successful streaming usage | Passed |
+| Unknown model error persistence | Passed |
+| Provider timeout error persistence | Passed |
+| Unknown cost stored as NULL | Passed |
+| Concurrent request persistence | Passed |
+| Graceful shutdown | Passed |
+| Controlled database write failure | Passed |
+| Writer recovery after database failure | Passed |
+
+### Manual Usage and Cost Measurements
+
+Successful requests were exercised through the Docker-based
+fake Gemini provider.
+
+Model: `gemini-3.6-flash`
+
+Configured input price: 0.75 USD per million tokens.
+
+Configured output price: 3.75 USD per million tokens.
+
+| Metric | Non-streaming | Streaming |
+|---|---:|---:|
+| Prompt tokens | 4 | 12 |
+| Completion tokens | 5 | 6 |
+| Total tokens | 9 | 18 |
+| Usage source | provider | estimated |
+| Cost USD | 0.0000217500 | 0.0000315000 |
+| Latency ms | 34 | 44 |
+
+Both calculated costs matched the configured pricing formula.
+
+The streaming response completed with [DONE], without
+exposing internal usage metadata in SSE chunks.
+
+The estimated streaming usage was expected because the fake
+provider did not supply authoritative streaming usage counts.
+
+### Concurrent Batch-Write Verification
+
+- Total requests: 100.
+- Parallel clients: 10.
+- Expected HTTP 404 responses: 100.
+- PostgreSQL usage records: 100.
+- Unique usage record IDs: 100.
+- Unique request IDs: 100.
+- Expected model_not_found errors: 100.
+- Records with NULL cost: 100.
+- Duplicate records observed: 0.
+- Persistence rate in this experiment: 100%.
+
+Unknown-model requests were used to isolate usage logging
+from external provider latency and charges.
+
+### Graceful Shutdown Verification
+
+A request was submitted immediately before stopping the
+application container.
+
+The request's usage record remained available after
+application shutdown.
+
+Worker shutdown statistics:
+
+- Written records: 103.
+- Dropped records: 0.
+- Lost records: 0.
+
+The application subsequently restarted successfully,
+and PostgreSQL and Redis readiness checks passed.
+
+### Controlled Database Write Failure
+
+A temporary PostgreSQL check constraint was introduced
+to reject one uniquely identified test usage record.
+
+- The HTTP response remained 404 model_not_found.
+- The background writer logged a CheckViolationError.
+- The rejected record was not persisted.
+- The temporary test constraint was removed.
+- A subsequent recovery record was persisted successfully.
+
+This verifies real PostgreSQL record-write failure handling
+and recovery without renaming or deleting the usage table.
+
+Database connectivity failure handling is covered by
+automated tests; the manual experiment specifically tested
+record rejection.
+
+### Known Limitations
+
+- Usage persistence is asynchronous and best-effort.
+- Process crashes and queue saturation may lose records.
+- The observed 100% persistence rate applies only to the
+  controlled concurrency experiment.
+- Live Gemini requests encountered provider timeouts.
+- Successful manual accounting tests used the fake provider.
+- Authoritative live streaming usage remains unverified.
+- Historical usage records alone cannot guarantee strict
+  real-time budget enforcement.
+- Cached-token counts are not separately persisted.
+- Retention and partitioning remain future improvements.
+### Post-Review Improvements
+
+| Decision | Rationale |
+|---|---|
+| Bounded streaming text buffer | Prevent unbounded accounting memory growth. |
+| Full-stream byte-count fallback | Continue estimating the entire response after buffer overflow. |
+| Positive configuration validation | Prevent unbounded queues and invalid batch settings. |
+| Strict token data validation | Reject invalid token counts before persistence. |
+| Additive PostgreSQL constraint | Protect new records without rewriting historical data. |
+| Combined accounting regression tests | Preserve independent Redis settlement and PostgreSQL usage logging. |
+| Gemini stream validation | Normalize malformed events and preserve internal usage metadata. |
+
+### Post-Review Verification
+
+- New regression tests: 74 passed.
+- Existing focused regression tests: 156 passed.
+- Full regression suite: 871 passed, 0 failures,
+  3 existing dependency deprecation warnings.
+- Docker startup and readiness verified.
+- PostgreSQL token constraint installed successfully.
+- Negative token insertion rejected.
+- Zero invalid historical usage records.
+- Successful streaming and non-streaming requests recorded in PostgreSQL.
+- Non-streaming Redis spend settlement verified.
+- Streaming Redis settlement remains deferred.

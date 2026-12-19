@@ -32,9 +32,9 @@ class PromptTokensDetails(BaseModel):
 
 
 class Usage(BaseModel):
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
+    prompt_tokens: int = Field(default=0, ge=0, strict=True)
+    completion_tokens: int = Field(default=0, ge=0, strict=True)
+    total_tokens: int = Field(default=0, ge=0, strict=True)
     prompt_tokens_details: PromptTokensDetails | None = None
 
     @model_validator(mode="after")
@@ -97,7 +97,7 @@ class ChatCompletionChunk(BaseModel):
     created: int
     model: str
     choices: list[StreamChoice]
-
+    usage: Optional[Usage] = None
 
 # ---------- Errors (standardized further in Week 2) ----------
 class ErrorBody(BaseModel):
