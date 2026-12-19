@@ -18,9 +18,10 @@ See `app/providers/base.py`. Owner: Person A.
 - `cache:exact:{hash}` — exact-match cache (Person A)
 - `cache:sem:{id}` — semantic cache entries (Person A)
 
-## Non-streaming chat budgets (Week 3 Day 3)
+## Chat budgets (Week 3 Day 3)
 
-Authenticated non-streaming chat requests reject a zero daily or monthly
+Streaming and non-streaming chat requests share the same daily and monthly
+budget check after authentication. Both reject a zero daily or monthly
 limit before consulting Redis, even during outages or with Redis disabled.
 If both are zero, the daily reset applies. NULL disables that limit.
 With Redis configured, positive limits are checked before the first provider
@@ -31,20 +32,28 @@ or concurrent requests can overshoot a soft limit. Multiple requests can
 all pass against the same balance. An estimate only checks projected spend.
 There are no reservations or refunds.
 
-Make one application-level settlement attempt for the final serving model's
+For non-streaming responses, make one settlement attempt for the final serving model's
 known cost after retries and fallback, including costs based on estimated
 usage. This does not guarantee durable exactly-once accounting.
 Unknown prices retain the pricing
 warning and successful response without a spend write. The recording time
 determines the UTC period. Counters expire after 2 and 40 days respectively.
-Streaming is outside this integration and does not enforce or record spend.
+
+Streaming checks previously recorded spend before opening the provider stream.
+The gateway does not yet add the current stream's cost to Redis. Repeated streams
+can therefore exceed a budget without increasing either counter. Person A's
+separate streaming token and cost logging work does not settle spend in Redis.
 
 Redis connectivity failures allow requests by default. With
 `BUDGET_FAIL_OPEN=false`, startup requires a nonempty `REDIS_URL`. Connectivity
 failure during a required check returns HTTP 503 `budget_unavailable` with
 `Retry-After: 5`. With both limits NULL, skip the check even in strict mode
-and still attempt to record known costs. With Redis disabled in default mode
+and still attempt to record known non-streaming costs. With Redis disabled in default mode
 there is no tracker.
+
+If a required check finds an invalid Redis counter, both modes reject the
+request with HTTP 503 `budget_unavailable` and `Retry-After: 5`. The gateway
+leaves the counters intact.
 
 An expected storage failure after provider success is logged at ERROR and
 the completed response is preserved. A lost reply may mean the write already

@@ -176,19 +176,6 @@ async def chat_completions(
     providers = request.app.state.providers
     targets = request.app.state.router.resolve(req.model)
 
-    if req.stream:
-        return await stream_response(
-            providers,
-            targets,
-            req,
-            request.app.state.health,
-            breaker_store=getattr(
-                request.app.state,
-                "breaker_store",
-                None,
-            ),
-        )
-
     budget = getattr(request.app.state, "budget_tracker", None)
     decision = None
     if budget is None:
@@ -208,6 +195,19 @@ async def chat_completions(
             err_type="server_error" if unavailable else "rate_limit_error",
             code="budget_unavailable" if unavailable else "budget_exceeded",
             headers={"Retry-After": str(decision.retry_after_s)},
+        )
+
+    if req.stream:
+        return await stream_response(
+            providers,
+            targets,
+            req,
+            request.app.state.health,
+            breaker_store=getattr(
+                request.app.state,
+                "breaker_store",
+                None,
+            ),
         )
 
     async def tracked_chat(target):

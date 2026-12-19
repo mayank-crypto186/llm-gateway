@@ -1,4 +1,4 @@
-"""Non-streaming accounting through the real gateway with isolated dependencies."""
+"""Chat budget checks and non-streaming settlement with isolated dependencies."""
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -16,7 +16,7 @@ from app.budget import BudgetTracker
 from app.pricing import PriceTable
 from app.providers.base import ProviderError
 from app.router import build_router
-from app.schemas import ChatCompletionResponse, Usage
+from app.schemas import ChatCompletionChunk, ChatCompletionResponse, Usage
 from app.security import hash_api_key
 
 PATH = "/v1/chat/completions"
@@ -217,23 +217,98 @@ async def test_settlement_failure_keeps_response_without_replay(gateway, monkeyp
                for r in caplog.records)
 
 
+@pytest.mark.parametrize("gateway", [True, False], indirect=True)
+@pytest.mark.parametrize("period,index", [("daily", 0), ("monthly", 1)])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_invalid_counter_blocks_chat(gateway, period, index, stream):
+    client, row, tracker, primary, secondary, _ = gateway
+    row[f"{period}_budget_usd"] = Decimal("1")
+    inner = tracker._inner
+    keys = inner._keys(row["id"], inner._clock())
+    await inner._r.set(keys[index], "corrupt")
+    response = await client.post(PATH, json={**BODY, "stream": stream})
+    assert response.status_code == 503
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.headers["retry-after"] == "5"
+    assert response.json() == {"error": {
+        "message": "Budget service is temporarily unavailable.",
+        "type": "server_error", "code": "budget_unavailable",
+    }}
+    for provider in (primary, secondary):
+        provider.chat.assert_not_called()
+        provider.stream.assert_not_called()
+    tracker.record.assert_not_called()
+    assert await inner._r.get(keys[index]) == "corrupt"
+    assert not await inner._r.exists(keys[1 - index])
+
+
+@pytest.mark.parametrize("period,wait", [("daily", "43200"), ("monthly", "129600")])
+async def test_exhausted_budget_blocks_stream(gateway, period, wait):
+    client, row, tracker, primary, secondary, _ = gateway
+    row[f"{period}_budget_usd"] = Decimal("1")
+    await tracker._inner.record(row["id"], Decimal("1"))
+    response = await client.post(PATH, json={**BODY, "stream": True})
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "budget_exceeded"
+    assert response.headers["retry-after"] == wait
+    primary.stream.assert_not_called()
+    secondary.stream.assert_not_called()
+    tracker.record.assert_not_called()
+
+
+@pytest.mark.parametrize("gateway,outage", [(True, False), (True, True), (False, True)],
+                         indirect=["gateway"])
+async def test_stream_budget_availability(gateway, outage):
+    client, row, tracker, primary, secondary, server = gateway
+    row["daily_budget_usd"] = Decimal("1")
+    await tracker._inner.record(row["id"], Decimal("0.25"))
+
+    async def chunks(req):
+        yield ChatCompletionChunk(id="stream", created=1, model=req.model, choices=[
+            {"delta": {"content": "hello"}, "finish_reason": "stop"}
+        ])
+
+    primary.stream = Mock(side_effect=chunks)
+    server.connected = not outage
+    try:
+        response = await client.post(PATH, json={**BODY, "stream": True})
+    finally:
+        server.connected = True
+    if outage and not main.settings.budget_fail_open:
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "budget_unavailable"
+        assert response.headers["retry-after"] == "5"
+        primary.stream.assert_not_called()
+    else:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert "hello" in response.text and response.text.endswith("data: [DONE]\n\n")
+        primary.stream.assert_called_once()
+    secondary.stream.assert_not_called()
+    tracker.record.assert_not_called()
+    assert await tracker.spent(row["id"]) == (Decimal("0.25"),) * 2
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("daily,monthly,wait", [
     (0, None, 43200), (None, 0, 129600), (0, 0, 43200), (1, 0, 129600),
 ])
-async def test_zero_limit_precedes_fail_open(gateway, monkeypatch, daily, monthly, wait):
+async def test_zero_limit_precedes_fail_open(gateway, monkeypatch, daily, monthly, wait, stream):
     client, row, tracker, primary, secondary, server = gateway
     row.update(daily_budget_usd=daily, monthly_budget_usd=monthly)
     read = AsyncMock(side_effect=AssertionError("unexpected Redis access"))
     monkeypatch.setattr(tracker._inner, "_counters", read)
     server.connected = False
     try:
-        response = await client.post(PATH, json=BODY)
+        response = await client.post(PATH, json={**BODY, "stream": stream})
     finally:
         server.connected = True
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "budget_exceeded"
     assert int(response.headers["retry-after"]) == wait
     read.assert_not_called()
+    primary.stream.assert_not_called()
+    secondary.stream.assert_not_called()
     primary.chat.assert_not_called()
     secondary.chat.assert_not_called()
     tracker.record.assert_not_called()

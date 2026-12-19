@@ -283,7 +283,10 @@ async def test_corruption_rejected_without_writes(budget, client, clock, monkeyp
     else:
         await client.set(keys[index], bad, ex=41)
     with pytest.raises(BudgetStateError):
-        await FailOpenBudgetTracker(budget).check(KEY, D(1), None)
+        await budget.check(KEY, D(1), None)
+    decision = await FailOpenBudgetTracker(budget).check(KEY, D(1), None)
+    assert not decision.allowed
+    assert decision.reason == "unavailable" and decision.retry_after_s == 5
     with pytest.raises(BudgetStateError):
         await budget.record(KEY, D("0.01"))
     assert await client.get(keys[1-index]) == "123"

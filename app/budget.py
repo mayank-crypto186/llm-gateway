@@ -226,6 +226,9 @@ class FailOpenBudgetTracker:
     async def check(self, api_key_id, daily_limit, monthly_limit, estimate=0) -> BudgetDecision:
         try:
             return await self._inner.check(api_key_id, daily_limit, monthly_limit, estimate)
+        except BudgetStateError:
+            log.error("Budget check denied due to invalid Redis spend counters")
+            return BudgetDecision(False, "unavailable", None, None, None, None, None, 5)
         except (redis_errors.AuthenticationError, redis_errors.AuthorizationError):
             raise
         except _OUTAGES as exc:
