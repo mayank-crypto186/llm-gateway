@@ -210,7 +210,7 @@
 - [x] Gemini metadata-only and malformed metadata tests
 - [x] Disconnect and unstarted stream regression tests
 - [x] Added 74 new regression test cases
-- [x] Full regression suite: 871 passed, 0 failures
+- [x] Full regression suite: 891 passed, 0 failures
 - [x] Compilation, linting and whitespace checks passed
 - [x] PostgreSQL constraint installation verified
 - [x] Negative token insertion rejected

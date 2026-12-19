@@ -639,7 +639,7 @@ record rejection.
 
 - New regression tests: 74 passed.
 - Existing focused regression tests: 156 passed.
-- Full regression suite: 871 passed, 0 failures,
+- Full regression suite: 891 passed, 0 failures,
   3 existing dependency deprecation warnings.
 - Docker startup and readiness verified.
 - PostgreSQL token constraint installed successfully.
