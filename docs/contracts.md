@@ -12,10 +12,73 @@ See `app/providers/base.py`. Owner: Person A.
 ## Redis key names
 
 - `rl:{api_key_id}` — rate limit bucket (Person B)
-- `budget:{api_key_id}:{yyyymmdd}` — daily spend (Person B)
+- `gw:spend:{api_key_id}:d:{YYYYMMDD}` — daily spend in UTC (Person B)
+- `gw:spend:{api_key_id}:m:{YYYYMM}` — monthly spend in UTC (Person B)
 - `cb:{provider}` — circuit breaker state (Person A)
 - `cache:exact:{hash}` — exact-match cache (Person A)
 - `cache:sem:{id}` — semantic cache entries (Person A)
+
+## Chat budgets (Week 3 Day 3)
+
+Streaming and non-streaming chat requests share the same daily and monthly
+budget check after authentication. Both reject a zero daily or monthly
+limit before consulting Redis, even during outages or with Redis disabled.
+If both are zero, the daily reset applies. NULL disables that limit.
+With Redis configured, positive limits are checked before the first provider
+attempt. Daily takes precedence when both positive limits are reached.
+HTTP 429 `budget_exceeded` includes `Retry-After` in seconds until the next UTC
+day or first of the next UTC month. Checks do not reserve funds. A request
+or concurrent requests can overshoot a soft limit. Multiple requests can
+all pass against the same balance. An estimate only checks projected spend.
+There are no reservations or refunds.
+
+For non-streaming responses, make one settlement attempt for the final serving
+model's known cost after retries and fallback, including costs based on
+estimated usage. Settlement is independent of asynchronous PostgreSQL usage
+logging and uses the same calculated Decimal cost as the response header and
+usage record when those are available. This does not guarantee durable
+exactly-once accounting. Unknown prices retain the pricing warning and
+successful response without a spend write. The recording time determines the
+UTC period. Counters expire after 2 and 40 days respectively.
+
+Streaming checks previously recorded spend before opening the provider stream.
+Streaming usage and cost are recorded asynchronously in PostgreSQL when usage
+logging is available. The gateway does not yet add the current stream's cost to
+Redis. Repeated streams can therefore exceed a budget without increasing either
+counter. PostgreSQL streaming usage logging is not Redis spend settlement;
+streaming settlement remains a pending integration task.
+
+Redis connectivity failures allow requests by default. With
+`BUDGET_FAIL_OPEN=false`, startup requires a nonempty `REDIS_URL`. Connectivity
+failure during a required check returns HTTP 503 `budget_unavailable` with
+`Retry-After: 5`. With both limits NULL, skip the check even in strict mode
+and still attempt to record known non-streaming costs. With Redis disabled in default mode
+there is no tracker.
+
+If a required check finds an invalid Redis counter, both modes reject the
+request with HTTP 503 `budget_unavailable` and `Retry-After: 5`. The gateway
+leaves the counters intact.
+
+An expected storage failure after provider success is logged at ERROR and
+the completed response is preserved. A lost reply may mean the write already
+succeeded. Settlement sends EVAL once through the shared pool, bypassing
+client command retries even when enabled by URL. There is no durable reconciliation or
+deduplication here. Missed writes or Redis data loss can undercount spending.
+
+### Precision coordination decision
+
+Use the ten decimal places of PR #33's final USD total for spend counters.
+One integer unit equals USD 0.0000000001. The nine-place reference scale
+would discard part of some charges. Pass the calculated Decimal directly,
+without converting through a float or summing rounded price components.
+The Redis script validates both counters and both sums before writing either
+key or changing expiry. Missing keys start at zero. Existing values must be
+canonical nonnegative decimal integers no larger than 9223372036854775807.
+The configured daily and monthly limits retain four decimal places.
+
+Existing PostgreSQL volumes require `db/migrations/002_monthly_budget.sql`
+before deploying the updated authentication and key-management queries.
+Updating `db/init.sql` alone only affects newly initialized databases.
 
 ## Per-key request rate limiter
 
@@ -159,9 +222,15 @@ the breaker state enum.
 
 ## Postgres schema
 
-`api_keys`: id, key_hash, name, created_at, revoked, rpm_limit, daily_budget, monthly_budget
+`api_keys`: `id` (UUID primary key), `name`, `key_prefix`, `key_hash` (unique),
+`rate_limit_per_min`, `daily_budget_usd` (NUMERIC(10,4)), `monthly_budget_usd`
+(NUMERIC(12,4)), `created_at`, `revoked_at` (NULL while active).
+The CLI rejects negative, non-finite or out-of-range limits and amounts
+that would require rounding to fit the column.
 
-`usage_logs`: id, key_id, request_id, model, provider, prompt_tokens, completion_tokens, cost, latency_ms, cache_hit, status, created_at
+`usage_logs`: the usage-logging implementation persists settled chat usage in
+PostgreSQL. The complete column list and delivery guarantees are documented in
+[Week 3 Day 3 — Asynchronous Usage Logging](#week-3-day-3--asynchronous-usage-logging).
 
 ## Provider error normalization
 
@@ -439,7 +508,10 @@ first chunk.
 
   Token counts match the settled response usage. Logs never contain prompt
   or completion content.
-- Streaming usage counting is deferred to Week 3 Day 3.
+- Streaming usage and cost accounting is implemented for the asynchronous
+  PostgreSQL usage records described in Week 3 Day 3. Redis budget pre-checks
+  also apply to streaming requests, but streaming spend is not yet settled
+  in Redis.
 
 ### Measured Token Estimation Comparison
 
@@ -663,7 +735,10 @@ Prompt and completion content is excluded from usage and cost logs.
 - Cache storage fees, grounding, tooling, alternate service tiers and
   other additional charges are outside the current calculation.
 - The gateway selects scheduled rates by UTC date at cost calculation time.
-- Streaming token and cost accounting is deferred to Week 3 Day 3.
+- Streaming usage and cost are calculated for asynchronous PostgreSQL usage
+  records. The normal non-streaming cost header is not available for the final
+  stream cost because HTTP headers have already been sent. Redis settlement of
+  streaming cost remains deferred.
 
 
 ## Week 3 Day 3 — Asynchronous Usage Logging
@@ -720,6 +795,9 @@ API-key attribution uses `api_keys.id::text`.
   through the existing ProviderError handler.
 - Authentication and request-validation failures occurring
   before the chat handler are outside usage logging scope.
+- Budget pre-check rejections (`budget_exceeded` and
+  `budget_unavailable`) are returned before any provider call.
+  These GatewayError responses are outside the current usage-record path.
 - Successful fallback requests are attributed to the actual
   serving provider and model.
 - Unknown costs remain NULL rather than zero.
@@ -741,8 +819,11 @@ API-key attribution uses `api_keys.id::text`.
   separately.
 - Partial-stream usage and calculated costs are estimates
   rather than authoritative provider charges.
-- Final streaming costs are persisted in PostgreSQL because
-  response headers have already been transmitted.
+- Final streaming costs are queued for best-effort PostgreSQL
+  persistence because response headers have already been
+  transmitted. Unknown costs remain NULL.
+- Streaming budget checks occur before the upstream stream is opened.
+  The completed or partial stream's cost is not yet settled in Redis.
 
 ### Delivery guarantees and limitations
 
@@ -753,6 +834,12 @@ prolonged database failures or shutdown timeouts.
 
 Asynchronous usage records must not be treated as the sole
 source of truth for strict real-time budget enforcement.
+
+Non-streaming Redis settlement and asynchronous usage persistence are
+independent, best-effort accounting paths. There is no durable cross-store
+reconciliation, and the Redis spend counter does not yet include streaming
+charges. Soft-limit overshoot, ambiguous or missed settlements and upstream
+charges not reflected in settled usage remain possible.
 
 Streaming estimates may exclude unreported thinking tokens
 and cache discounts.

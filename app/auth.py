@@ -27,6 +27,7 @@ class ApiKey:
     name: str
     rate_limit_per_min: int
     daily_budget_usd: Decimal | None
+    monthly_budget_usd: Decimal | None = None
 
 
 def _unauthorized(message: str, code: str) -> GatewayError:
@@ -64,7 +65,7 @@ async def require_api_key(request: Request) -> ApiKey:
     try:
         row = await pool.fetchrow(
             """
-            SELECT id, name, rate_limit_per_min, daily_budget_usd
+            SELECT id, name, rate_limit_per_min, daily_budget_usd, monthly_budget_usd
             FROM api_keys
             WHERE key_hash = $1 AND revoked_at IS NULL
             """,
@@ -87,4 +88,5 @@ async def require_api_key(request: Request) -> ApiKey:
         name=row["name"],
         rate_limit_per_min=row["rate_limit_per_min"],
         daily_budget_usd=row["daily_budget_usd"],
+        monthly_budget_usd=row.get("monthly_budget_usd"),
     )

@@ -1,4 +1,3 @@
-
 import logging
 import math
 import time
@@ -11,9 +10,10 @@ from redis.asyncio import Redis
 from app.auth import ApiKey, require_api_key
 from app.breaker import InMemoryBreakerStore
 from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
+from app.budget import BudgetTracker, FailOpenBudgetTracker, zero_budget_decision
 from app.config import settings
 from app.db import lifespan as db_lifespan
-from app.errors import register_error_handlers
+from app.errors import GatewayError, register_error_handlers
 from app.logging_setup import setup_logging
 from app.middleware import RequestIDMiddleware
 from app.pricing import calculate_cost, format_usd, load_prices, log_unpriced
@@ -45,6 +45,7 @@ from app.usage_log import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     def clear_runtime_state():
+        app.state.budget_tracker = None
         app.state.rate_limiter = None
         app.state.breaker_store = None
         app.state.usage_logger = None
@@ -55,6 +56,8 @@ async def lifespan(app: FastAPI):
 
     # Prevent stale runtime references across application lifecycles.
     clear_runtime_state()
+    if not settings.budget_fail_open and not settings.redis_url.strip():
+        raise ValueError("BUDGET_FAIL_OPEN=false requires a configured REDIS_URL")
 
     async with AsyncExitStack() as cleanup:
         # Initialize and register database lifecycle cleanup.
@@ -74,6 +77,9 @@ async def lifespan(app: FastAPI):
             cleanup.callback(clear_runtime_state)
 
             app.state.redis = redis
+            app.state.budget_tracker = FailOpenBudgetTracker(
+                BudgetTracker(redis), fail_open=settings.budget_fail_open
+            )
 
             if callable(getattr(redis, "register_script", None)):
                 app.state.breaker_store = FailOpenBreakerStore(
@@ -211,6 +217,30 @@ async def chat_completions(
     providers = request.app.state.providers
     targets = request.app.state.router.resolve(req.model)
 
+    # Check the authenticated key's budget before either chat path.
+    budget = getattr(request.app.state, "budget_tracker", None)
+    daily_limit = getattr(api_key, "daily_budget_usd", None)
+    monthly_limit = getattr(api_key, "monthly_budget_usd", None)
+    decision = None
+
+    if budget is None:
+        decision = zero_budget_decision(daily_limit, monthly_limit)
+    elif daily_limit is not None or monthly_limit is not None:
+        decision = await budget.check(api_key.id, daily_limit, monthly_limit)
+
+    if decision is not None and not decision.allowed:
+        unavailable = decision.reason == "unavailable"
+        raise GatewayError(
+            status_code=503 if unavailable else 429,
+            message=(
+                "Budget service is temporarily unavailable."
+                if unavailable else f"{decision.reason.capitalize()} budget exceeded."
+            ),
+            err_type="server_error" if unavailable else "rate_limit_error",
+            code="budget_unavailable" if unavailable else "budget_exceeded",
+            headers={"Retry-After": str(decision.retry_after_s)},
+        )
+
     if req.stream:
         return await stream_response(
             providers,
@@ -284,10 +314,13 @@ async def chat_completions(
 
         if cost.priced and cost.amount is not None:
             cost_amount = cost.amount
-
             response.headers["X-Gateway-Cost-USD"] = format_usd(
                 cost_amount
             )
+
+            # Settle the final serving model once, independently of usage logging.
+            if budget is not None:
+                await budget.record(api_key.id, cost_amount)
 
     # Queue the settled usage without waiting for a database write.
     if ctx is not None:
