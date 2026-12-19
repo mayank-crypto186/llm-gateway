@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -41,9 +42,14 @@ class Settings(BaseSettings):
 
     # Usage logging (Postgres usage_logs, written in the background)
     usage_log_enabled: bool = True
-    usage_log_queue_size: int = 10000
-    usage_log_batch_size: int = 100
-    usage_log_flush_interval: float = 1.0
+    usage_log_queue_size: int = Field(default=10000, gt=0)
+    usage_log_batch_size: int = Field(default=100, gt=0)
+    usage_log_flush_interval: float = Field(
+        default=1.0, gt=0, allow_inf_nan=False
+    )
+    # Retained completion text for streaming token estimates (UTF-8 bytes).
+    # After this limit, use the full stream's byte count instead of buffering.
+    usage_log_stream_buffer_bytes: int = Field(default=1_048_576, gt=0)
 
     # Ignore extra variables from .env
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

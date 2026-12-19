@@ -16,6 +16,7 @@ status and timing. Delivery is best effort (see docs/contracts.md).
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from contextlib import suppress
@@ -26,7 +27,7 @@ from decimal import Decimal
 import asyncpg
 
 from app.config import settings
-from app.logging_setup import request_id_var  # adjust to where your request id lives
+from app.logging_setup import request_id_var
 from app.pricing import calculate_cost
 from app.providers.base import ProviderError
 from app.tokens import resolve_usage
@@ -54,8 +55,28 @@ CREATE TABLE IF NOT EXISTS usage_logs (
     usage_source      TEXT CHECK (usage_source IN ('provider', 'estimated')),
     cost_usd          NUMERIC(20, 10),
     latency_ms        INTEGER,
-    cache_hit         BOOLEAN NOT NULL DEFAULT FALSE
+    cache_hit         BOOLEAN NOT NULL DEFAULT FALSE,
+    CONSTRAINT usage_logs_tokens_nonnegative CHECK (
+        prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens >= 0
+    )
 );
+-- Old volumes may contain legacy rows. NOT VALID enforces the check on
+-- new/updated rows without scanning or rejecting pre-existing records.
+-- ensure_schema holds a transaction advisory lock during this upgrade.
+DO $usage_constraints$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'usage_logs'::regclass
+          AND conname = 'usage_logs_tokens_nonnegative'
+    ) THEN
+        ALTER TABLE usage_logs
+        ADD CONSTRAINT usage_logs_tokens_nonnegative CHECK (
+            prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens >= 0
+        ) NOT VALID;
+    END IF;
+END;
+$usage_constraints$;
 CREATE INDEX IF NOT EXISTS usage_logs_key_created_idx ON usage_logs (key_id, created_at);
 CREATE INDEX IF NOT EXISTS usage_logs_created_idx ON usage_logs (created_at);
 """
@@ -100,6 +121,14 @@ class UsageRecord:
     cache_hit: bool = False
     id: uuid.UUID = field(default_factory=uuid.uuid4)
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def __post_init__(self) -> None:
+        # PostgreSQL stores these fields in signed 32-bit INTEGER columns.
+        # Reject bools, fractional values, negatives and overflow at the boundary.
+        for name in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 <= value <= 2_147_483_647:
+                raise ValueError(f"{name} must be an integer between 0 and 2147483647")
 
     def as_row(self) -> tuple:
         """Values in the order of INSERT_SQL's columns."""
@@ -200,6 +229,22 @@ class UsageLogger:
         acquire_timeout: float = 5.0,
         sleep=asyncio.sleep,
     ):
+        for name, value in (
+            ("queue_size", queue_size),
+            ("batch_size", batch_size),
+            ("max_attempts", max_attempts),
+        ):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        for name, value in (
+            ("flush_interval", flush_interval),
+            ("acquire_timeout", acquire_timeout),
+            ("retry_delay", retry_delay),
+        ):
+            minimum_ok = value >= 0 if name == "retry_delay" else value > 0
+            if not math.isfinite(value) or not minimum_ok:
+                raise ValueError(f"{name} must be finite and within the allowed range")
+
         self._pool = pool
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
         self._batch_size = batch_size
@@ -417,7 +462,19 @@ def make_stream_usage_hook(request, ctx: UsageContext, messages):
         try:
             if ctx.logged:
                 return
-            usage = resolve_usage(summary.usage, messages, summary.text)
+            # If retained text was discarded, count the entire UTF-8 stream
+            # using the byte heuristic. Reported provider usage still wins.
+            completion_bytes = (
+                summary.text_bytes
+                if getattr(summary, "text_truncated", False)
+                else None
+            )
+            usage = resolve_usage(
+                summary.usage,
+                messages,
+                summary.text,
+                completion_bytes=completion_bytes,
+            )
             logger.info(
                 "usage provider=%s model=%s prompt=%d completion=%d total=%d source=%s streamed=true",
                 target.provider,

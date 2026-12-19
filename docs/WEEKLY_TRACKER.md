@@ -199,26 +199,23 @@
 - [x] Exception-safe application lifecycle integration
 - [x] Graceful shutdown queue flushing
 
-### Verification
+### Peer Review Corrections
 
-- [x] Full regression suite — 664 passed, 0 failed
-- [x] Three existing dependency deprecation warnings
-- [x] Day 3 focused suites — 105 tests collected
-- [x] Python compilation and Pyflakes checks
-- [x] Real PostgreSQL usage persistence
-- [x] Successful fake-provider chat and streaming checks
-- [x] Correct non-streaming and streaming cost calculations
-- [x] Request ID and API-key correlation
-- [x] Concurrent verification — 100 requests, 100 records
-- [x] No duplicate records observed
-- [x] Graceful shutdown — 103 written, 0 dropped, 0 lost
-- [x] Controlled PostgreSQL write failure and recovery
-- [x] Temporary database test constraint removed
-
-### Pending
-
-- [ ] Final documentation review
-- [ ] Live provider streaming usage verification
-- [ ] Coordination with Person B's budget implementation
-- [ ] Pull request and peer review
-- [ ] Merge into main
+- [x] Bounded streaming memory accounting
+- [x] Full-response token estimation after buffer overflow
+- [x] Positive usage logging configuration validation
+- [x] Usage schema and record token validation
+- [x] PostgreSQL non-negative token constraints
+- [x] Combined Redis budget and PostgreSQL usage tests
+- [x] Gemini metadata-only and malformed metadata tests
+- [x] Disconnect and unstarted stream regression tests
+- [x] Added 74 new regression test cases
+- [x] Full regression suite: 871 passed, 0 failures
+- [x] Compilation, linting and whitespace checks passed
+- [x] PostgreSQL constraint installation verified
+- [x] Negative token insertion rejected
+- [x] Existing records preserved; zero invalid legacy records
+- [x] Docker combined accounting verification
+- [x] Streaming and non-streaming usage persistence verified
+- [x] Redis non-streaming settlement verified
+- [ ] Final peer review and merge

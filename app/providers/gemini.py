@@ -326,6 +326,12 @@ def usage_from_metadata(meta) -> Usage | None:
     if not isinstance(meta, dict):
         raise ValueError("Invalid Gemini usage metadata")
 
+    for field in ("candidatesTokenCount", "thoughtsTokenCount"):
+        if field in meta and (
+            type(meta[field]) is not int or meta[field] < 0
+        ):
+            raise ValueError("Invalid Gemini usage token counts")
+
     prompt = meta.get("promptTokenCount", 0)
     total = meta.get("totalTokenCount", prompt)
 
@@ -576,20 +582,32 @@ class GeminiProvider(Provider):
                             line[5:].strip()
                         )
 
+                        if not isinstance(data, dict):
+                            raise ValueError("Invalid Gemini stream event")
+
+                        if "usageMetadata" in data and data["usageMetadata"] is None:
+                            raise ValueError("Invalid Gemini usage metadata")
+
                         event_usage = usage_from_metadata(
                             data.get("usageMetadata")
                         )
                         if event_usage is not None:
                             latest_usage = event_usage
 
-                        candidates = (
-                            data.get("candidates") or []
-                        )
+                        candidates = data.get("candidates", [])
+                        if not isinstance(candidates, list) or any(
+                            not isinstance(candidate, dict) for candidate in candidates
+                        ):
+                            raise ValueError("Invalid Gemini stream candidates")
+
+                        feedback = data.get("promptFeedback", {})
+                        if not isinstance(feedback, dict):
+                            raise ValueError("Invalid Gemini prompt feedback")
+                        block = feedback.get("blockReason")
+                        if block is not None and not isinstance(block, str):
+                            raise ValueError("Invalid Gemini block reason")
 
                         if not candidates:
-                            block = (
-                                data.get("promptFeedback") or {}
-                            ).get("blockReason")
 
                             if block:
                                 raise ProviderError(
@@ -613,26 +631,37 @@ class GeminiProvider(Provider):
 
                             continue
 
-                        # Delay the role chunk until actual
-                        # provider output is available.
+                        # Validate candidate fields before yielding even the
+                        # role chunk, so malformed first events are HTTP errors.
+                        cand = candidates[0]
+                        content = cand.get("content", {})
+                        if not isinstance(content, dict):
+                            raise ValueError("Invalid Gemini stream content")
+                        parts = content.get("parts", [])
+                        if not isinstance(parts, list):
+                            raise ValueError("Invalid Gemini stream parts")
+
+                        text_parts = []
+                        for part in parts:
+                            if not isinstance(part, dict):
+                                raise ValueError("Invalid Gemini stream part")
+                            part_text = part.get("text", "")
+                            thought = part.get("thought", False)
+                            if not isinstance(part_text, str) or not isinstance(thought, bool):
+                                raise ValueError("Invalid Gemini stream text")
+                            if not thought:
+                                text_parts.append(part_text)
+
+                        reason = cand.get("finishReason")
+                        if reason is not None and not isinstance(reason, str):
+                            raise ValueError("Invalid Gemini stream finish reason")
+
+                        text = "".join(text_parts)
+
+                        # Delay the role chunk until actual provider output.
                         if not started:
                             started = True
-
-                            yield make(
-                                DeltaMessage(role="assistant")
-                            )
-
-                        cand = candidates[0]
-
-                        parts = (
-                            cand.get("content") or {}
-                        ).get("parts") or []
-
-                        text = "".join(
-                            p.get("text", "")
-                            for p in parts
-                            if not p.get("thought")
-                        )
+                            yield make(DeltaMessage(role="assistant"))
 
                         if text:
                             yield make(
@@ -640,10 +669,6 @@ class GeminiProvider(Provider):
                                     content=text
                                 )
                             )
-
-                        reason = cand.get(
-                            "finishReason"
-                        )
 
                         if reason:
                             finished = True
@@ -679,7 +704,7 @@ class GeminiProvider(Provider):
             raise ProviderError(
                 502,
                 "invalid_stream_data",
-                f"Unreadable stream data: {e}",
+                "Unreadable stream data",
                 False,
                 self.name,
             ) from e

@@ -1,4 +1,3 @@
-
 import json
 import logging
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from fastapi.responses import StreamingResponse
 from starlette.types import Scope, Receive, Send
 
 from app.breaker import BreakerConfig, CircuitBreakers
+from app.config import settings
 from app.providers.base import Provider, ProviderError
 from app.resilience import call_with_fallback
 from app.router import Target
@@ -64,13 +64,57 @@ class StreamSummary:
     text: str
     usage: Usage | None
     error_code: str | None
+    text_bytes: int | None = None
+    text_truncated: bool = False
 
 
-def _delta_text(chunk: ChatCompletionChunk) -> str:
-    return "".join(
-        (choice.delta.content or "")
-        for choice in chunk.choices
-    )
+class StreamTextBuffer:
+    """Retain at most limit bytes; count every generated UTF-8 byte.
+
+    Once overflowed, release the buffered text and continue incrementing the
+    byte count. Encoding in small slices also bounds temporary byte allocations.
+    """
+
+    def __init__(self, limit: int):
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("stream text buffer limit must be positive")
+        self.limit = limit
+        self.text_bytes = 0
+        self.text_truncated = False
+        self._buffer = bytearray()
+
+    @property
+    def text(self) -> str:
+        return self._buffer.decode("utf-8")
+
+    def add(self, text: str) -> None:
+        for offset in range(0, len(text), 16_384):
+            part = text[offset:offset + 16_384].encode(
+                "utf-8", errors="replace"
+            )
+            self.text_bytes += len(part)
+            if self.text_truncated:
+                continue
+            if self.text_bytes > self.limit:
+                self._buffer.clear()
+                self.text_truncated = True
+            else:
+                self._buffer.extend(part)
+
+    def add_chunk(self, chunk: ChatCompletionChunk) -> None:
+        for choice in chunk.choices:
+            self.add(choice.delta.content or "")
+
+    def summary(self, *, outcome, chunks, usage, error_code) -> StreamSummary:
+        return StreamSummary(
+            outcome=outcome,
+            chunks=chunks,
+            text=self.text,
+            usage=usage,
+            error_code=error_code,
+            text_bytes=self.text_bytes,
+            text_truncated=self.text_truncated,
+        )
 
 
 def _chunk_json(chunk: ChatCompletionChunk) -> str:
@@ -97,7 +141,11 @@ async def sse_stream(
     outcome = "disconnected"
     chunks = 0
 
-    text_parts: list[str] = []
+    text_buffer = (
+        StreamTextBuffer(settings.usage_log_stream_buffer_bytes)
+        if usage_hook is not None
+        else None
+    )
     provider_usage: Usage | None = None
     error_code: str | None = None
 
@@ -108,9 +156,8 @@ async def sse_stream(
         if first.choices:
             chunks += 1
 
-            text_parts.append(
-                _delta_text(first)
-            )
+            if text_buffer is not None:
+                text_buffer.add_chunk(first)
 
             yield sse(_chunk_json(first))
 
@@ -124,9 +171,8 @@ async def sse_stream(
 
             chunks += 1
 
-            text_parts.append(
-                _delta_text(chunk)
-            )
+            if text_buffer is not None:
+                text_buffer.add_chunk(chunk)
 
             yield sse(_chunk_json(chunk))
 
@@ -170,10 +216,9 @@ async def sse_stream(
         if usage_hook is not None:
             try:
                 usage_hook(
-                    StreamSummary(
+                    text_buffer.summary(
                         outcome=outcome,
                         chunks=chunks,
-                        text="".join(text_parts),
                         usage=provider_usage,
                         error_code=error_code,
                     )
@@ -343,11 +388,14 @@ async def stream_response(
         if usage_hook is None or usage_reported:
             return
 
+        # The upstream first chunk has already been fetched, even though
+        # no client-facing chunk was sent. Account for it as partial usage.
+        text_buffer = StreamTextBuffer(settings.usage_log_stream_buffer_bytes)
+        text_buffer.add_chunk(first)
         stream_usage_hook(
-            StreamSummary(
+            text_buffer.summary(
                 outcome="disconnected",
                 chunks=0,
-                text=_delta_text(first),
                 usage=first.usage,
                 error_code=None,
             )

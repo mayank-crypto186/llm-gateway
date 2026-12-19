@@ -623,3 +623,28 @@ record rejection.
   real-time budget enforcement.
 - Cached-token counts are not separately persisted.
 - Retention and partitioning remain future improvements.
+### Post-Review Improvements
+
+| Decision | Rationale |
+|---|---|
+| Bounded streaming text buffer | Prevent unbounded accounting memory growth. |
+| Full-stream byte-count fallback | Continue estimating the entire response after buffer overflow. |
+| Positive configuration validation | Prevent unbounded queues and invalid batch settings. |
+| Strict token data validation | Reject invalid token counts before persistence. |
+| Additive PostgreSQL constraint | Protect new records without rewriting historical data. |
+| Combined accounting regression tests | Preserve independent Redis settlement and PostgreSQL usage logging. |
+| Gemini stream validation | Normalize malformed events and preserve internal usage metadata. |
+
+### Post-Review Verification
+
+- New regression tests: 74 passed.
+- Existing focused regression tests: 156 passed.
+- Full regression suite: 871 passed, 0 failures,
+  3 existing dependency deprecation warnings.
+- Docker startup and readiness verified.
+- PostgreSQL token constraint installed successfully.
+- Negative token insertion rejected.
+- Zero invalid historical usage records.
+- Successful streaming and non-streaming requests recorded in PostgreSQL.
+- Non-streaming Redis spend settlement verified.
+- Streaming Redis settlement remains deferred.
