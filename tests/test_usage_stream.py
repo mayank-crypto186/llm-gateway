@@ -71,6 +71,17 @@ async def run(first, items, error=None, hook=None):
 
 
 # ---------- sse_stream: the hook and the usage it carries ----------
+@pytest.mark.parametrize("late", [Usage(), Usage(total_tokens=7), Usage(prompt_tokens=5)])
+async def test_incomplete_event_keeps_latest_complete_breakdown(late):
+    first = chunk("hello", usage=Usage(prompt_tokens=1, completion_tokens=1))
+    events, summaries, _ = await run(first, [
+        chunk(finish="stop"), usage_only(USAGE), usage_only(late),
+    ])
+    assert events[-1] == "data: [DONE]\n\n"
+    (summary,) = summaries
+    assert summary.usage == USAGE
+
+
 @pytest.mark.asyncio
 async def test_hook_gets_a_summary_when_the_stream_completes():
     events, summaries, state = await run(chunk("Hel"), [chunk("lo"), chunk(None, "stop", USAGE)])

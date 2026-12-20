@@ -5,10 +5,12 @@ from unittest.mock import AsyncMock
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import anyio
 import fakeredis
 import fakeredis.aioredis
 import pytest
 from redis import exceptions as redis_errors
+from redis.asyncio import Redis
 
 from app.budget import (BudgetTracker, FailOpenBudgetTracker, from_units, next_day_start, next_month_start,
                         to_units, BudgetStateError, MAX_UNITS)
@@ -16,6 +18,48 @@ from app.budget import (BudgetTracker, FailOpenBudgetTracker, from_units, next_d
 D = Decimal
 KEY = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
+
+
+async def test_cancel_pending_settlement_disconnects_before_pool_reuse():
+    """A loopback RESP stub withholds the EVAL reply. Use real redis-py I/O."""
+    pending = asyncio.Event()
+    disconnected = asyncio.Event()
+    commands = []
+    connections = []
+
+    async def serve(reader, writer):
+        connections.append(writer)
+        try:
+            while line := await reader.readline():
+                parts = []
+                for _ in range(int(line[1:])):
+                    size = int((await reader.readline())[1:])
+                    parts.append((await reader.readexactly(size + 2))[:-2])
+                command = parts[0].upper()
+                commands.append(command)
+                if command == b"EVAL":
+                    pending.set()
+                    if await reader.read(1) == b"":
+                        disconnected.set()
+                    return
+                writer.write(b"+PONG\r\n" if command == b"PING" else b"+OK\r\n")
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server, Redis(host="127.0.0.1", port=port, max_connections=1) as client:
+        with anyio.fail_after(3):
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(BudgetTracker(client).record, KEY, D("0.01"))
+                await pending.wait()
+                tasks.cancel_scope.cancel()
+            await disconnected.wait()
+            assert await client.ping()
+        assert commands.count(b"EVAL") == 1
+        assert len(connections) == 2
 
 
 class Clock:

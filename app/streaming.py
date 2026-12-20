@@ -13,9 +13,11 @@ from app.providers.base import Provider, ProviderError
 from app.resilience import call_with_fallback
 from app.router import Target
 from app.schemas import ChatCompletionChunk, ChatCompletionRequest, Usage
+from app.tokens import provider_usage_reported
 
 
 logger = logging.getLogger("uvicorn.error")
+SETTLEMENT_TIMEOUT_S = 2.0
 
 
 class ManagedStreamingResponse(StreamingResponse):
@@ -42,7 +44,7 @@ class ManagedStreamingResponse(StreamingResponse):
                 finally:
                     if self.on_close is not None:
                         try:
-                            self.on_close()
+                            await self.on_close()
 
                         except Exception:
                             logger.exception(
@@ -150,7 +152,7 @@ async def sse_stream(
     error_code: str | None = None
 
     try:
-        if first.usage is not None:
+        if provider_usage_reported(first.usage):
             provider_usage = first.usage
 
         if first.choices:
@@ -162,7 +164,7 @@ async def sse_stream(
             yield sse(_chunk_json(first))
 
         async for chunk in rest:
-            if chunk.usage is not None:
+            if provider_usage_reported(chunk.usage):
                 provider_usage = chunk.usage
 
             # Usage-only chunks are internal accounting metadata.
@@ -253,6 +255,7 @@ async def stream_response(
     health,
     breaker_store=None,
     usage_hook=None,
+    settle_cost=None,
 ) -> StreamingResponse:
 
     breakers = (
@@ -365,18 +368,19 @@ async def stream_response(
     )
 
     usage_reported = False
+    stream_cost = None
 
     def stream_usage_hook(summary: StreamSummary):
         """Settle usage once using the actual serving target."""
 
-        nonlocal usage_reported
+        nonlocal usage_reported, stream_cost
 
         if usage_hook is None or usage_reported:
             return
 
         usage_reported = True
 
-        usage_hook(
+        stream_cost = usage_hook(
             target,
             fallbacks,
             summary,
@@ -401,6 +405,20 @@ async def stream_response(
             )
         )
 
+    async def finish_accounting():
+        # Runs under the response's cancellation shield after upstream cleanup.
+        # The synchronous hook has already queued the PostgreSQL record.
+        report_unstarted_stream()
+        if settle_cost is not None and stream_cost is not None:
+            with anyio.move_on_after(SETTLEMENT_TIMEOUT_S) as deadline:
+                await settle_cost(stream_cost)
+            if deadline.cancel_called:
+                logging.getLogger("gateway.budget").error(
+                    "Stream settlement deadline exceeded; no retry",
+                    extra={"streamed": True, "failure_category": "timeout",
+                           "settlement_confirmed": False, "retry_attempted": False},
+                )
+
     return ManagedStreamingResponse(
         sse_stream(
             first,
@@ -414,7 +432,7 @@ async def stream_response(
         ),
         upstream=upstream,
         on_close=(
-            report_unstarted_stream
+            finish_accounting
             if usage_hook is not None
             else None
         ),
