@@ -692,3 +692,40 @@ record rejection.
 - Disabled-by-default behavior: passed.
 - Raw key leakage check: zero matches.
 - Usage inspection verified with a logged failed request.
+
+### Week 3 Day 5 — Live Concurrency Verification
+
+Test environment: Locust 2.48.0, Python 3.12.5, fake-provider
+stack, real Redis and PostgreSQL.
+
+All five live concurrency scenarios passed.
+
+| Scenario | Sent | Admitted | Rate-limited | Result |
+|---|---:|---:|---:|---|
+| Burst | 14,014 | 78 | 13,936 | PASS |
+| Steady | 150 | 150 | 0 | PASS |
+| Isolation | 22,666 | 269 | 22,397 | PASS |
+| Two instances | 13,978 | 79 | 13,899 | PASS |
+| Small rate limit | 13,850 | 13 | 13,837 | PASS |
+| Total | 64,658 | 589 | 64,069 | PASS |
+
+### Correctness findings
+
+- No over-admission observed in the tested scenarios.
+- No false rate-limit rejections observed for paced keys.
+- Per-key isolation verified.
+- Shared Redis enforcement verified across two gateway instances.
+- PostgreSQL usage counts matched admitted requests.
+- All 30 temporary test keys were revoked.
+- No active load-test keys remained.
+- Automated scenario runner exited with code 0.
+
+### Limitations
+
+Locust reported CPU utilization above 90% during two-instance
+testing. These results establish observed correctness under the
+tested workloads, rather than production performance benchmarks.
+
+The tests do not prove the absence of every possible concurrency
+race. Concurrent monetary budget enforcement remains outside
+the current test scope.

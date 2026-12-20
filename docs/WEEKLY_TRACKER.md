@@ -233,3 +233,18 @@
 - [x] Real PostgreSQL integration test
 - [x] Live Docker verification
 - [x] Raw key leakage check
+
+### Week 3 Day 5 — Person A
+
+- [x] Separate Locust environment configured
+- [x] Token-bucket correctness oracle implemented
+- [x] Burst, steady and isolation scenarios implemented
+- [x] 33 new correctness-oracle regression tests passed.
+- [x] All five live concurrency scenarios passed
+- [x] 64,658 observed requests across five load tests
+- [x] Two-instance shared Redis verification completed
+- [x] All 30 temporary API keys revoked
+- [x] Full regression suite: 1,041 passed, 0 skipped
+- [x] Real PostgreSQL admin integration test passed.
+- [x] Three existing dependency deprecation warnings.
+- [ ] Pull request submitted
