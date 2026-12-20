@@ -1,4 +1,4 @@
-"""Chat budget checks and non-streaming settlement with isolated dependencies."""
+"""Chat budget checks and settlement with isolated dependencies."""
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -75,7 +75,7 @@ async def test_exhaustion_prevents_provider_calls(gateway, period, wait):
     client, row, tracker, primary, secondary, _ = gateway
     row[f"{period}_budget_usd"] = Decimal("0")
     response = await client.post(PATH, json=BODY)
-    assert response.status_code == 429
+    assert response.status_code == 402
     assert response.headers["retry-after"] == wait
     assert response.json()["error"]["code"] == "budget_exceeded"
     primary.chat.assert_not_called()
@@ -109,10 +109,10 @@ async def test_settle_only_final_response_after_retry(gateway, fallback):
 async def test_first_success_exhausts_monthly_budget(gateway):
     client, row, tracker, primary, _, _ = gateway
     row["monthly_budget_usd"] = Decimal("0.0001")
-    primary.chat.return_value.usage = Usage(prompt_tokens=1000, total_tokens=1000)
+    primary.chat.return_value.usage = Usage(prompt_tokens=1000, completion_tokens=0, total_tokens=1000)
     assert (await client.post(PATH, json=BODY)).status_code == 200
     blocked = await client.post(PATH, json=BODY)
-    assert blocked.status_code == 429
+    assert blocked.status_code == 402
     assert blocked.headers["retry-after"] == "129600"
     primary.chat.assert_awaited_once()
     tracker.record.assert_awaited_once()
@@ -248,7 +248,7 @@ async def test_exhausted_budget_blocks_stream(gateway, period, wait):
     row[f"{period}_budget_usd"] = Decimal("1")
     await tracker._inner.record(row["id"], Decimal("1"))
     response = await client.post(PATH, json={**BODY, "stream": True})
-    assert response.status_code == 429
+    assert response.status_code == 402
     assert response.json()["error"]["code"] == "budget_exceeded"
     assert response.headers["retry-after"] == wait
     primary.stream.assert_not_called()
@@ -279,14 +279,19 @@ async def test_stream_budget_availability(gateway, outage):
         assert response.json()["error"]["code"] == "budget_unavailable"
         assert response.headers["retry-after"] == "5"
         primary.stream.assert_not_called()
+        tracker.record.assert_not_called()
+        expected = Decimal("0.25")
     else:
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         assert "hello" in response.text and response.text.endswith("data: [DONE]\n\n")
         primary.stream.assert_called_once()
+        tracker.record.assert_awaited_once()
+        amount = tracker.record.await_args.args[1]
+        assert amount > 0
+        expected = Decimal("0.25") + (0 if outage else amount)
     secondary.stream.assert_not_called()
-    tracker.record.assert_not_called()
-    assert await tracker.spent(row["id"]) == (Decimal("0.25"),) * 2
+    assert await tracker.spent(row["id"]) == (expected,) * 2
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -303,7 +308,7 @@ async def test_zero_limit_precedes_fail_open(gateway, monkeypatch, daily, monthl
         response = await client.post(PATH, json={**BODY, "stream": stream})
     finally:
         server.connected = True
-    assert response.status_code == 429
+    assert response.status_code == 402
     assert response.json()["error"]["code"] == "budget_exceeded"
     assert int(response.headers["retry-after"]) == wait
     read.assert_not_called()
@@ -319,7 +324,7 @@ async def test_zero_limit_without_redis(gateway, monkeypatch):
     monkeypatch.setattr(main.app.state, "budget_tracker", None)
     row["monthly_budget_usd"] = Decimal(0)
     response = await client.post(PATH, json=BODY)
-    assert response.status_code == 429
+    assert response.status_code == 402
     assert int(response.headers["retry-after"]) > 0
     primary.chat.assert_not_called()
 
