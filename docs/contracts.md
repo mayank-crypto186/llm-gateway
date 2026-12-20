@@ -858,3 +858,74 @@ Upstream charges incurred during unsuccessful retry or
 fallback attempts may not be recoverable from settled usage.
 
 No retention policy or table partitioning is implemented yet.
+
+## Admin API — Week 3 Day 4
+
+The admin API supports creating, listing, inspecting and
+revoking gateway API keys.
+
+Authentication uses a separate ADMIN_TOKEN supplied through
+the Authorization: Bearer header.
+
+Ordinary gateway API keys cannot authorize administrative
+operations.
+
+When ADMIN_TOKEN is unset or shorter than 32 characters,
+the admin API is disabled and returns HTTP 404 admin_disabled.
+
+### Endpoints
+
+| Method | Endpoint | Success status |
+|---|---|---|
+| POST | /admin/keys | 201 |
+| GET | /admin/keys | 200 |
+| GET | /admin/keys/{id} | 200 |
+| POST | /admin/keys/{id}/revoke | 200 |
+
+### Key management
+
+- Raw gateway keys are returned only during creation.
+- Key hashes are never included in API responses.
+- Creation responses use Cache-Control: no-store.
+- Key revocation is idempotent.
+- Revocation preserves historical usage records.
+- Daily and monthly budgets are validated against the
+  existing PostgreSQL numeric column definitions.
+- Budget values support up to four decimal places.
+- Monetary values are returned as decimal strings.
+
+### Listing and inspection
+
+Key listing supports include_revoked, limit and offset.
+The default limit is 50 and the maximum is 200.
+
+Inspection returns key metadata and PostgreSQL usage
+aggregates for the UTC day, UTC month and all time.
+
+Usage includes request counts, token counts, known cost,
+unpriced request counts and last-used timestamps.
+
+Usage analytics are eventually consistent because the
+usage logger writes asynchronously.
+
+PostgreSQL usage summaries are analytics, not the
+authoritative Redis budget-enforcement counters.
+
+### Error responses
+
+- 401 invalid_admin_token
+- 404 admin_disabled
+- 404 key_not_found
+- 400/422 invalid input
+- 503 admin_unavailable
+
+### Database compatibility
+
+The admin API uses the existing api_keys table:
+
+- rate_limit_per_min
+- daily_budget_usd
+- monthly_budget_usd
+- revoked_at
+
+No new database migration is required.

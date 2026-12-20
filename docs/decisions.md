@@ -648,3 +648,47 @@ record rejection.
 - Successful streaming and non-streaming requests recorded in PostgreSQL.
 - Non-streaming Redis spend settlement verified.
 - Streaming Redis settlement remains deferred.
+
+## Week 3 Day 4 — Admin API
+
+### Architectural decisions
+
+| Decision | Rationale |
+|---|---|
+| Separate admin credential | Prevent normal gateway keys from performing administrative operations. |
+| Disabled by default | Administrative access must be explicitly configured. |
+| Constant-time comparison | Avoid straightforward timing leakage during token comparison. |
+| One-time key disclosure | The raw gateway key is returned only during creation. |
+| Timestamp-based revocation | Preserve key metadata and historical usage records. |
+| Parameterized queries | Keep request data separate from SQL statements. |
+| Existing schema reuse | Avoid duplicate columns and unnecessary migrations. |
+| Decimal budget validation | Prevent silent rounding and database overflow. |
+| PostgreSQL usage aggregation | Provide historical analytics independently of Redis enforcement. |
+
+### Limitations
+
+- The admin API uses a shared administrative credential.
+- There is no per-administrator role or permission system.
+- Dedicated admin login rate limiting is not implemented.
+- Production deployments should restrict admin endpoint
+  access at the network or reverse-proxy layer.
+- Admin token rotation requires configuration reload
+  or application restart.
+- Existing key limits cannot be edited through the admin API.
+- Offset pagination may shift during concurrent key creation.
+- Usage analytics may lag behind live request processing.
+- Redis budget enforcement and PostgreSQL usage analytics
+  remain separate systems.
+- Existing streaming budget settlement limitations remain
+  unchanged.
+
+### Verification
+
+- Full regression suite: record final verified result.
+- Real PostgreSQL key lifecycle integration: passed.
+- Docker application and database readiness: passed.
+- Admin privilege separation: passed.
+- Creation, listing, inspection and revocation: passed.
+- Disabled-by-default behavior: passed.
+- Raw key leakage check: zero matches.
+- Usage inspection verified with a logged failed request.
