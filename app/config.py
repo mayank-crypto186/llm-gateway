@@ -8,6 +8,8 @@ class Settings(BaseSettings):
     database_url: str = ""
     redis_url: str = "redis://localhost:6379/0"
     budget_fail_open: bool = True
+    # Opt-in only for isolated fake-provider load tests.
+    loadtest_fake_only: bool = False
     groq_base_url: str = "https://api.groq.com/openai/v1"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -39,6 +41,11 @@ class Settings(BaseSettings):
 
     # Path to the price table YAML. Empty means app/model_prices.yaml.
     prices_path: str = ""
+
+    # Admin API (create, list, inspect and revoke gateway keys). Empty disables it.
+    # Must be at least 32 characters. Generate one with:
+    #   python -c "import secrets; print(secrets.token_urlsafe(32))"
+    admin_token: str = ""
 
     # Usage logging (Postgres usage_logs, written in the background)
     usage_log_enabled: bool = True

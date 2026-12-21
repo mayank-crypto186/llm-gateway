@@ -458,7 +458,9 @@ def make_stream_usage_hook(request, ctx: UsageContext, messages):
     app_state = request.app.state
     ctx.streamed = True
 
-    def hook(target, fallbacks: int, summary) -> None:
+    def hook(target, fallbacks: int, summary) -> Decimal | None:
+        # Return the same price for Redis even if the usage writer is offline.
+        cost = None
         try:
             if ctx.logged:
                 return
@@ -484,12 +486,13 @@ def make_stream_usage_hook(request, ctx: UsageContext, messages):
                 usage.total_tokens,
                 usage.source,
             )
-            cost = None
             prices = getattr(app_state, "prices", None)
             if prices is not None:
                 priced = calculate_cost(prices, target.provider, target.model, usage)
                 if priced.priced:
                     cost = priced.amount
+            if getattr(app_state, "usage_logger", None) is None:
+                return cost
             status = {"completed": "ok", "disconnected": "disconnected"}.get(
                 summary.outcome, "error"
             )
@@ -506,5 +509,6 @@ def make_stream_usage_hook(request, ctx: UsageContext, messages):
             submit(app_state, ctx, record)
         except Exception:
             logger.exception("stream usage logging failed")
+        return cost
 
     return hook

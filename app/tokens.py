@@ -1,7 +1,7 @@
 """Token counting.
 
-Provider-reported usage is always preferred. Estimation only runs when a provider
-reports no usage at all, so the normal path costs nothing.
+Prefer complete provider usage. Estimate both components if the billable
+breakdown is missing or inconsistent.
 
 Estimates use tiktoken (OpenAI's tokenizer), which is an approximation for other
 providers' models, so estimated numbers are labelled source="estimated". The
@@ -175,10 +175,11 @@ class TokenUsage:
 
 
 def provider_usage_reported(usage: Usage | None) -> bool:
-    """A provider that reports nothing leaves every count at zero."""
-    return usage is not None and (
-        usage.prompt_tokens > 0 or usage.completion_tokens > 0 or usage.total_tokens > 0
-    )
+    """Require explicit billable components. Schema defaults can hide omissions."""
+    if usage is None or not {"prompt_tokens", "completion_tokens"} <= usage.model_fields_set:
+        return False
+    total = usage.prompt_tokens + usage.completion_tokens
+    return total > 0 and ("total_tokens" not in usage.model_fields_set or usage.total_tokens == total)
 
 
 def completion_text(response: ChatCompletionResponse) -> str:
@@ -196,7 +197,7 @@ def resolve_usage(
 
     completion_bytes is supplied only if a streaming text buffer overflowed.
     The byte heuristic counts the entire response, not just the retained prefix.
-    Reported provider usage always takes priority.
+    Complete provider usage always takes priority.
     """
 
     if provider_usage_reported(provider_usage):

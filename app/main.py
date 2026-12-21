@@ -3,6 +3,7 @@ import math
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
+import httpx
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -10,15 +11,17 @@ from redis.asyncio import Redis
 from app.auth import ApiKey, require_api_key
 from app.breaker import InMemoryBreakerStore
 from app.breaker_store import FailOpenBreakerStore, RedisBreakerStore
-from app.budget import BudgetTracker, FailOpenBudgetTracker, zero_budget_decision
+from app.budget import BudgetTracker, FailOpenBudgetTracker
+from app.budget_deps import record_spend, require_budgeted_key
 from app.config import settings
 from app.db import lifespan as db_lifespan
-from app.errors import GatewayError, register_error_handlers
+from app.errors import register_error_handlers
 from app.logging_setup import setup_logging
 from app.middleware import RequestIDMiddleware
 from app.pricing import calculate_cost, format_usd, load_prices, log_unpriced
 from app.provider_health import HealthTracker
-from app.providers.base import ProviderError
+from app.providers.base import ProviderError, make_timeout
+from app.loadtest_safety import require_fake_loadtest, validate_fake_settings
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.ratelimit import FailOpenRateLimiter, TokenBucketLimiter
@@ -29,6 +32,7 @@ from app.routes_models import router as models_router
 from app.routes_status import router as status_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 from app.streaming import stream_response
+from app.admin import register_admin, setup_admin
 from app.tokens import apply_usage, start_encoder_loading
 from app.usage_log import (
     UsageContext,
@@ -42,6 +46,10 @@ from app.usage_log import (
 )
 
 
+# Keep the authentication dependency available for existing ASGI overrides.
+__all__ = ["app", "require_api_key"]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     def clear_runtime_state():
@@ -49,6 +57,7 @@ async def lifespan(app: FastAPI):
         app.state.rate_limiter = None
         app.state.breaker_store = None
         app.state.usage_logger = None
+        app.state.loadtest_fake_only = False
 
         # An absent Redis attribute denotes an unconfigured client.
         if hasattr(app.state, "redis"):
@@ -56,6 +65,7 @@ async def lifespan(app: FastAPI):
 
     # Prevent stale runtime references across application lifecycles.
     clear_runtime_state()
+    validate_fake_settings(settings)
     if not settings.budget_fail_open and not settings.redis_url.strip():
         raise ValueError("BUDGET_FAIL_OPEN=false requires a configured REDIS_URL")
 
@@ -102,16 +112,28 @@ async def lifespan(app: FastAPI):
             app.state.breaker_store = InMemoryBreakerStore()
 
         # Register provider cleanup immediately after initialization.
-        groq = GroqProvider()
-        cleanup.push_async_callback(groq.aclose)
+        def make_provider(cls):
+            if settings.loadtest_fake_only:
+                # Disable environment proxies and redirects for the fake-only path.
+                client = httpx.AsyncClient(
+                    timeout=make_timeout(), trust_env=False, follow_redirects=False
+                )
+                cleanup.push_async_callback(client.aclose)
+                return cls(client=client)
+            provider = cls()
+            cleanup.push_async_callback(provider.aclose)
+            return provider
 
-        gemini = GeminiProvider()
-        cleanup.push_async_callback(gemini.aclose)
+        groq = make_provider(GroqProvider)
+        gemini = make_provider(GeminiProvider)
 
         app.state.providers = {
             "groq": groq,
             "gemini": gemini,
         }
+
+        app.state.loadtest_fake_only = settings.loadtest_fake_only
+        cleanup.callback(setattr, app.state, "loadtest_fake_only", False)
 
         # Load model routing configuration.
         app.state.router = load_router(
@@ -138,6 +160,7 @@ async def lifespan(app: FastAPI):
         )
 
         await start_usage_logging(app)
+        setup_admin(app)
 
         # Initialize token estimation in the background.
         start_encoder_loading()
@@ -163,6 +186,7 @@ register_error_handlers(app)
 
 app.include_router(models_router)
 app.include_router(status_router)
+register_admin(app)
 
 
 @app.exception_handler(ProviderError)
@@ -197,13 +221,16 @@ async def chat_completions(
     req: ChatCompletionRequest,
     request: Request,
     response: Response,
-    api_key: ApiKey = Depends(require_api_key),
+    api_key: ApiKey = Depends(require_budgeted_key),
 ):
-    # Create a usage context only when usage logging is available.
-    # This also preserves compatibility with test apps that bypass lifespan.
+    require_fake_loadtest(request)
+    # Stream cost calculation must also work when the usage writer is disabled.
     ctx = None
+    budget = getattr(request.app.state, "budget_tracker", None)
 
-    if getattr(request.app.state, "usage_logger", None) is not None:
+    if getattr(request.app.state, "usage_logger", None) is not None or (
+        req.stream and budget is not None
+    ):
         ctx = UsageContext(
             key_id=str(api_key.id),
             requested_model=req.model,
@@ -217,30 +244,6 @@ async def chat_completions(
     providers = request.app.state.providers
     targets = request.app.state.router.resolve(req.model)
 
-    # Check the authenticated key's budget before either chat path.
-    budget = getattr(request.app.state, "budget_tracker", None)
-    daily_limit = getattr(api_key, "daily_budget_usd", None)
-    monthly_limit = getattr(api_key, "monthly_budget_usd", None)
-    decision = None
-
-    if budget is None:
-        decision = zero_budget_decision(daily_limit, monthly_limit)
-    elif daily_limit is not None or monthly_limit is not None:
-        decision = await budget.check(api_key.id, daily_limit, monthly_limit)
-
-    if decision is not None and not decision.allowed:
-        unavailable = decision.reason == "unavailable"
-        raise GatewayError(
-            status_code=503 if unavailable else 429,
-            message=(
-                "Budget service is temporarily unavailable."
-                if unavailable else f"{decision.reason.capitalize()} budget exceeded."
-            ),
-            err_type="server_error" if unavailable else "rate_limit_error",
-            code="budget_unavailable" if unavailable else "budget_exceeded",
-            headers={"Retry-After": str(decision.retry_after_s)},
-        )
-
     if req.stream:
         return await stream_response(
             providers,
@@ -252,6 +255,7 @@ async def chat_completions(
                 "breaker_store",
                 None,
             ),
+            settle_cost=lambda cost: record_spend(request, api_key, cost),
             usage_hook=(
                 make_stream_usage_hook(
                     request,
@@ -319,8 +323,7 @@ async def chat_completions(
             )
 
             # Settle the final serving model once, independently of usage logging.
-            if budget is not None:
-                await budget.record(api_key.id, cost_amount)
+            await record_spend(request, api_key, cost_amount)
 
     # Queue the settled usage without waiting for a database write.
     if ctx is not None:

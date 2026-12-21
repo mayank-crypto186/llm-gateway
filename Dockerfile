@@ -21,6 +21,14 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --timeout 120 -r requirements-dev.txt
 COPY --chown=appuser:appuser tests ./tests
 COPY --chown=appuser:appuser tools ./tools
+COPY --chown=appuser:appuser \
+    loadtests/__init__.py \
+    loadtests/bounds.py \
+    loadtests/verify_limiter.py \
+    loadtests/limiter_oracle.py \
+    loadtests/quota.py \
+    loadtests/locust_support.py \
+    ./loadtests/
 COPY pytest.ini .
 USER appuser
 RUN python -m pytest -p no:cacheprovider --collect-only -q

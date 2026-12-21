@@ -146,7 +146,22 @@ def test_thinking_tokens_inside_the_completion_count_are_kept():
     assert usage.completion_tokens == 362
 
 
-@pytest.mark.parametrize("missing", [None, Usage()])
+@pytest.mark.parametrize("prompt,completion", [(0, 7), (7, 0)])
+def test_explicit_zero_component_is_billable(prompt, completion):
+    reported = Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=7)
+    resolved = tokens.resolve_usage(reported, [], "ignored")
+    assert resolved.source == "provider"
+    assert (resolved.prompt_tokens, resolved.completion_tokens) == (prompt, completion)
+
+
+@pytest.mark.parametrize("missing", [
+    None, Usage(), Usage(total_tokens=100),
+    Usage(prompt_tokens=10, total_tokens=10),
+    Usage(completion_tokens=10, total_tokens=10),
+    Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+    Usage(prompt_tokens=4, completion_tokens=6, total_tokens=7),
+    Usage(prompt_tokens=4, completion_tokens=6, total_tokens=0),
+])
 def test_no_provider_usage_is_estimated(fake_encoder, missing):
     messages = [ChatMessage(role="user", content="hi")]
     usage = tokens.resolve_usage(missing, messages, "hello there friend")

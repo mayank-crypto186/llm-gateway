@@ -18,16 +18,21 @@ See `app/providers/base.py`. Owner: Person A.
 - `cache:exact:{hash}` — exact-match cache (Person A)
 - `cache:sem:{id}` — semantic cache entries (Person A)
 
-## Chat budgets (Week 3 Day 3)
+## Chat budgets (Week 3 Day 4)
 
 Streaming and non-streaming chat requests share the same daily and monthly
-budget check after authentication. Both reject a zero daily or monthly
-limit before consulting Redis, even during outages or with Redis disabled.
+budget check after authentication and rate limiting. A budget rejection
+consumes a rate-limit token when the limiter is active. Both paths reject
+a zero daily or monthly limit without reading spend counters, even during outages.
 If both are zero, the daily reset applies. NULL disables that limit.
 With Redis configured, positive limits are checked before the first provider
 attempt. Daily takes precedence when both positive limits are reached.
-HTTP 429 `budget_exceeded` includes `Retry-After` in seconds until the next UTC
-day or first of the next UTC month. Checks do not reserve funds. A request
+HTTP 402 `budget_exceeded` returns an error of type `budget_error` with
+`budget` (daily or monthly), `reset_at` (ISO 8601 UTC) and `retry_after_s`.
+`X-Budget-Reset` and `Retry-After` mirror the reset time and delay.
+`X-Budget-Daily-Remaining` and `X-Budget-Monthly-Remaining` show known
+balances at request start in USD rounded down to six decimal places.
+Checks do not reserve funds. A request
 or concurrent requests can overshoot a soft limit. Multiple requests can
 all pass against the same balance. An estimate only checks projected spend.
 There are no reservations or refunds.
@@ -41,18 +46,18 @@ exactly-once accounting. Unknown prices retain the pricing warning and
 successful response without a spend write. The recording time determines the
 UTC period. Counters expire after 2 and 40 days respectively.
 
-Streaming checks previously recorded spend before opening the provider stream.
-Streaming usage and cost are recorded asynchronously in PostgreSQL when usage
-logging is available. The gateway does not yet add the current stream's cost to
-Redis. Repeated streams can therefore exceed a budget without increasing either
-counter. PostgreSQL streaming usage logging is not Redis spend settlement;
-streaming settlement remains a pending integration task.
+For a stream, the usage hook calculates the serving model's cost once from
+reported usage or an estimate of the observed text. It queues the PostgreSQL
+record when logging is enabled. After closing the upstream stream, the
+gateway attempts one Redis settlement for the same known cost, even if the
+writer is disabled. Failed or disconnected streams include partial usage,
+including prefetched output. Estimates may differ from actual provider charges.
 
 Redis connectivity failures allow requests by default. With
 `BUDGET_FAIL_OPEN=false`, startup requires a nonempty `REDIS_URL`. Connectivity
 failure during a required check returns HTTP 503 `budget_unavailable` with
 `Retry-After: 5`. With both limits NULL, skip the check even in strict mode
-and still attempt to record known non-streaming costs. With Redis disabled in default mode
+and still attempt to record known costs. With Redis disabled in default mode
 there is no tracker.
 
 If a required check finds an invalid Redis counter, both modes reject the
@@ -64,6 +69,11 @@ the completed response is preserved. A lost reply may mean the write already
 succeeded. Settlement sends EVAL once through the shared pool, bypassing
 client command retries even when enabled by URL. There is no durable reconciliation or
 deduplication here. Missed writes or Redis data loss can undercount spending.
+Stream cleanup shields settlement from client disconnects and gives the
+Redis attempt a two-second deadline after upstream cleanup. A timeout leaves
+the write unconfirmed and does not undo the queued PostgreSQL record.
+Unexpected tracker defects are logged separately at the HTTP boundary
+without exception contents or replaying the write.
 
 ### Precision coordination decision
 
@@ -114,10 +124,9 @@ never appear in Redis keys or logs because diagnostics can expose them.
 
 ## HTTP rate limiting
 
-`GET /v1/models` authenticates the API key before checking quota. Missing,
+`GET /v1/models` and `POST /v1/chat/completions` authenticate before checking quota. Missing,
 invalid and revoked keys consume no tokens. Each authenticated key has an
-independent bucket keyed by its database UUID. `POST /v1/chat/completions`
-is not covered by this HTTP integration.
+independent bucket keyed by its database UUID, shared by both routes.
 
 The bucket starts full. Capacity defaults to the key's `rate_limit_per_min`
 unless a burst capacity is configured. Tokens refill continuously at
@@ -475,7 +484,13 @@ first chunk.
   HTTP 502 `provider_error` response for non-streaming requests.
   When cache metadata is absent, the original three-count response shape
   is preserved.
-- When provider usage is missing (all zeros), the gateway estimates usage
+- Day 4 shared usage contract for both chat paths: provider usage must
+  explicitly supply prompt and completion counts. Either may be zero.
+  An omitted total is their sum. An inconsistent total, a missing component
+  or all-zero counts trigger estimation of both components. Never infer the
+  billable split from a total alone. Streams retain the latest complete
+  breakdown across empty or incomplete events, including after finish.
+- When no usable breakdown is available, the gateway estimates usage
   using `TOKEN_ENCODING` (default: `cl100k_base`) and chat-format overhead
   (3 per message, 1 per name, and 3 for reply priming). Estimates are approximate
   for other tokenizers. Non-text content is not counted.
@@ -517,8 +532,7 @@ first chunk.
   or completion content.
 - Streaming usage and cost accounting is implemented for the asynchronous
   PostgreSQL usage records described in Week 3 Day 3. Redis budget pre-checks
-  also apply to streaming requests, but streaming spend is not yet settled
-  in Redis.
+  also apply to streaming requests, with known spend settled during cleanup.
 
 ### Measured Token Estimation Comparison
 
@@ -744,8 +758,7 @@ Prompt and completion content is excluded from usage and cost logs.
 - The gateway selects scheduled rates by UTC date at cost calculation time.
 - Streaming usage and cost are calculated for asynchronous PostgreSQL usage
   records. The normal non-streaming cost header is not available for the final
-  stream cost because HTTP headers have already been sent. Redis settlement of
-  streaming cost remains deferred.
+  stream cost because HTTP headers have already been sent.
 
 
 ## Week 3 Day 3 — Asynchronous Usage Logging
@@ -830,7 +843,7 @@ API-key attribution uses `api_keys.id::text`.
   persistence because response headers have already been
   transmitted. Unknown costs remain NULL.
 - Streaming budget checks occur before the upstream stream is opened.
-  The completed or partial stream's cost is not yet settled in Redis.
+  The gateway attempts to settle known completed or partial costs in Redis.
 
 ### Delivery guarantees and limitations
 
@@ -842,10 +855,9 @@ prolonged database failures or shutdown timeouts.
 Asynchronous usage records must not be treated as the sole
 source of truth for strict real-time budget enforcement.
 
-Non-streaming Redis settlement and asynchronous usage persistence are
+Redis settlement and asynchronous usage persistence are
 independent, best-effort accounting paths. There is no durable cross-store
-reconciliation, and the Redis spend counter does not yet include streaming
-charges. Soft-limit overshoot, ambiguous or missed settlements and upstream
+reconciliation. Soft-limit overshoot, ambiguous or missed settlements and upstream
 charges not reflected in settled usage remain possible.
 
 Streaming estimates may exclude unreported thinking tokens
@@ -858,3 +870,74 @@ Upstream charges incurred during unsuccessful retry or
 fallback attempts may not be recoverable from settled usage.
 
 No retention policy or table partitioning is implemented yet.
+
+## Admin API — Week 3 Day 4
+
+The admin API supports creating, listing, inspecting and
+revoking gateway API keys.
+
+Authentication uses a separate ADMIN_TOKEN supplied through
+the Authorization: Bearer header.
+
+Ordinary gateway API keys cannot authorize administrative
+operations.
+
+When ADMIN_TOKEN is unset or shorter than 32 characters,
+the admin API is disabled and returns HTTP 404 admin_disabled.
+
+### Endpoints
+
+| Method | Endpoint | Success status |
+|---|---|---|
+| POST | /admin/keys | 201 |
+| GET | /admin/keys | 200 |
+| GET | /admin/keys/{id} | 200 |
+| POST | /admin/keys/{id}/revoke | 200 |
+
+### Key management
+
+- Raw gateway keys are returned only during creation.
+- Key hashes are never included in API responses.
+- Creation responses use Cache-Control: no-store.
+- Key revocation is idempotent.
+- Revocation preserves historical usage records.
+- Daily and monthly budgets are validated against the
+  existing PostgreSQL numeric column definitions.
+- Budget values support up to four decimal places.
+- Monetary values are returned as decimal strings.
+
+### Listing and inspection
+
+Key listing supports include_revoked, limit and offset.
+The default limit is 50 and the maximum is 200.
+
+Inspection returns key metadata and PostgreSQL usage
+aggregates for the UTC day, UTC month and all time.
+
+Usage includes request counts, token counts, known cost,
+unpriced request counts and last-used timestamps.
+
+Usage analytics are eventually consistent because the
+usage logger writes asynchronously.
+
+PostgreSQL usage summaries are analytics, not the
+authoritative Redis budget-enforcement counters.
+
+### Error responses
+
+- 401 invalid_admin_token
+- 404 admin_disabled
+- 404 key_not_found
+- 400/422 invalid input
+- 503 admin_unavailable
+
+### Database compatibility
+
+The admin API uses the existing api_keys table:
+
+- rate_limit_per_min
+- daily_budget_usd
+- monthly_budget_usd
+- revoked_at
+
+No new database migration is required.

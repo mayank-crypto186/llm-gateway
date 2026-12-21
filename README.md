@@ -232,3 +232,12 @@ provider routing and fallback.
 
 Removed models are not silently mapped to replacement models,
 because their capabilities, behavior and pricing may differ.
+
+## Load Testing
+
+The gateway includes Locust-based concurrency tests for per-key
+rate-limiter correctness, including burst, steady, isolation,
+and multi-instance scenarios.
+
+See [Load Testing Guide](loadtests/README.md) for setup,
+execution instructions and result interpretation.

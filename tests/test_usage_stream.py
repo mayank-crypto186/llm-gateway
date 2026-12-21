@@ -8,6 +8,7 @@ import pytest
 import respx
 
 from app.pricing import build_prices
+from app.providers.groq import GroqProvider
 from app.providers.base import ProviderError
 from app.providers.gemini import GeminiProvider, parse_response, usage_from_metadata
 from app.router import Target
@@ -71,6 +72,17 @@ async def run(first, items, error=None, hook=None):
 
 
 # ---------- sse_stream: the hook and the usage it carries ----------
+@pytest.mark.parametrize("late", [Usage(), Usage(total_tokens=7), Usage(prompt_tokens=5)])
+async def test_incomplete_event_keeps_latest_complete_breakdown(late):
+    first = chunk("hello", usage=Usage(prompt_tokens=1, completion_tokens=1))
+    events, summaries, _ = await run(first, [
+        chunk(finish="stop"), usage_only(USAGE), usage_only(late),
+    ])
+    assert events[-1] == "data: [DONE]\n\n"
+    (summary,) = summaries
+    assert summary.usage == USAGE
+
+
 @pytest.mark.asyncio
 async def test_hook_gets_a_summary_when_the_stream_completes():
     events, summaries, state = await run(chunk("Hel"), [chunk("lo"), chunk(None, "stop", USAGE)])
@@ -142,6 +154,56 @@ def sse_body(*events):
     return "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()
 
 
+@pytest.mark.parametrize("layout", ["nested", "top", "both", "partial", "conflict", "cached", "late"])
+async def test_groq_stream_usage_layouts(layout, caplog):
+    counts = dict(prompt_tokens=5, completion_tokens=2, total_tokens=7)
+    base = dict(id="chat", model="test", created=1)
+    finish = dict(base, choices=[{"delta": {"content": "hi"}, "finish_reason": "stop"}])
+    events = [finish]
+    if layout == "late":
+        events.append(dict(base, choices=[]))
+    if layout in ("top", "both", "conflict", "cached"):
+        finish["usage"] = counts
+    if layout == "partial":
+        finish["usage"] = {"total_tokens": 7}
+    if layout != "top":
+        nested = counts.copy()
+        if layout == "conflict":
+            nested.update(completion_tokens=9, total_tokens=14)
+        if layout == "cached":
+            nested["prompt_tokens_details"] = {"cached_tokens": 3}
+        events[-1]["x_groq"] = {"usage": nested}
+
+    def send(request):
+        assert json.loads(request.content)["stream"] is True
+        return httpx.Response(200, content=sse_body(*events) + b"data: [DONE]\n\n")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+        source = GroqProvider(api_key="test", client=client).stream(stream_req())
+        summaries = []
+        output = [s async for s in sse_stream(await anext(source), source, usage_hook=summaries.append)]
+    assert len(output) == 2 and output[-1] == "data: [DONE]\n\n"
+    assert "usage" not in output[0] and "x_groq" not in output[0]
+    (summary,) = summaries
+    assert summary.text == "hi"
+    if layout == "cached":
+        counts["prompt_tokens_details"] = {"cached_tokens": 3}
+    assert summary.usage == Usage(**counts)
+    assert ("Conflicting Groq usage" in caplog.text) == (layout == "conflict")
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 1.5, "2", None])
+async def test_groq_rejects_invalid_nested_counts(invalid):
+    event = dict(id="chat", model="test", created=1, choices=[],
+                 x_groq={"usage": {"prompt_tokens": 5, "completion_tokens": invalid}})
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=sse_body(event)))
+    async with httpx.AsyncClient(transport=transport) as client:
+        source = GroqProvider(api_key="test", client=client).stream(stream_req())
+        with pytest.raises(ProviderError) as exc:
+            await anext(source)
+        assert exc.value.code == "invalid_stream_data"
+
+
 def stream_req():
     return ChatCompletionRequest(
         model="gemini-test", messages=[ChatMessage(role="user", content="hi")], stream=True
@@ -149,6 +211,26 @@ def stream_req():
 
 
 TEXT_EVENT = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hel"}]}}]}
+
+
+@pytest.mark.parametrize("separate", [True, False])
+async def test_gemini_snapshot_survives_disconnect_on_first_content(separate):
+    meta = {"usageMetadata": {"promptTokenCount": 6, "candidatesTokenCount": 2}}
+    events = [meta, TEXT_EVENT] if separate else [{**TEXT_EVENT, **meta}]
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=sse_body(*events)))
+    async with httpx.AsyncClient(transport=transport) as client:
+        source = GeminiProvider(api_key="test", client=client).stream(stream_req())
+        first = await anext(source)
+        assert first.choices[0].delta.role == "assistant"
+        summaries = []
+        output = sse_stream(first, source, usage_hook=summaries.append)
+        assert "usage" not in await anext(output)
+        text = await anext(output)
+        assert "Hel" in text and "usage" not in text
+        await output.aclose()
+    (summary,) = summaries
+    assert summary.outcome == "disconnected"
+    assert summary.usage == Usage(prompt_tokens=6, completion_tokens=2, total_tokens=8)
 
 
 def final_event(**extra):
@@ -177,7 +259,9 @@ async def test_gemini_finish_chunk_carries_usage():
     assert chunks[-1].choices[0].finish_reason == "stop"
     # completion = total - prompt, so thinking tokens are included
     assert chunks[-1].usage == Usage(prompt_tokens=6, completion_tokens=34, total_tokens=40)
-    assert all(c.usage is None for c in chunks[:-1])
+    assert chunks[-2].choices[0].delta.content == "lo"
+    assert chunks[-2].usage == chunks[-1].usage
+    assert all(c.usage is None for c in chunks[:-2])
     await provider.aclose()
 
 

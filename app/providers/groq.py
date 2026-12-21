@@ -1,4 +1,8 @@
+import json
+import logging
+
 import httpx
+from pydantic import ValidationError
 
 from app.config import settings
 from app.providers.base import (
@@ -13,8 +17,34 @@ from app.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    Usage,
 )
-from pydantic import ValidationError
+from app.tokens import provider_usage_reported
+
+
+def _stream_chunk(data: str) -> ChatCompletionChunk:
+    event = json.loads(data)
+    chunk = ChatCompletionChunk.model_validate(event)
+    extra = event.get("x_groq")
+    if not isinstance(extra, dict) or extra.get("usage") is None:
+        return chunk
+
+    nested = Usage.model_validate(extra["usage"])
+    if not provider_usage_reported(nested):
+        return chunk
+    # The standard representation wins when both are complete. Never sum them.
+    top = chunk.usage
+    if not provider_usage_reported(top):
+        chunk.usage = nested
+    elif (top.prompt_tokens, top.completion_tokens) != (nested.prompt_tokens, nested.completion_tokens):
+        logging.getLogger(__name__).warning("Conflicting Groq usage; using top-level usage")
+    elif nested.prompt_tokens_details and nested.prompt_tokens_details.cached_tokens is not None:
+        if top.prompt_tokens_details is None or top.prompt_tokens_details.cached_tokens is None:
+            top.prompt_tokens_details = nested.prompt_tokens_details
+        elif top.prompt_tokens_details != nested.prompt_tokens_details:
+            logging.getLogger(__name__).warning("Conflicting Groq cached usage; using top-level usage")
+    return chunk
+
 
 class GroqProvider(Provider):
     name = "groq"
@@ -105,7 +135,7 @@ class GroqProvider(Provider):
                         if data == "[DONE]":
                             done = True
                             break
-                        yield ChatCompletionChunk.model_validate_json(data)
+                        yield _stream_chunk(data)
                 finally:
                     await lines.aclose()
 
@@ -123,7 +153,7 @@ class GroqProvider(Provider):
             raise ProviderError(
                 502,
                 "invalid_stream_data",
-                f"Unreadable stream data: {e}",
+                "Unreadable stream data",
                 False,
                 self.name,
             ) from e
