@@ -8,6 +8,8 @@ class Settings(BaseSettings):
     database_url: str = ""
     redis_url: str = "redis://localhost:6379/0"
     budget_fail_open: bool = True
+    # Opt-in only for isolated fake-provider load tests.
+    loadtest_fake_only: bool = False
     groq_base_url: str = "https://api.groq.com/openai/v1"
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
 

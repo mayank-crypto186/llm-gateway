@@ -1,26 +1,15 @@
-"""Decide whether a per-key rate limiter behaved correctly under load.
+"""Validate production token-bucket response contracts and observed admissions.
 
-Pure functions, no Locust import, so the logic is unit-tested
-(tests/test_loadtest_oracle.py) and reusable by other load tools.
-
-The model is a token bucket: a fresh key can send `burst` requests at once, and tokens come
-back at `refill_per_minute`. In a run of T seconds a correct limiter admits at most
-    burst + refill_per_minute / 60 * T     (plus a small measurement slack)
-requests, however many clients send in parallel. Admitting more means requests were counted
-wrongly under concurrency (a race). Admitting far fewer than `burst` means requests were
-rejected that should not have been.
-
-Other algorithms: a sliding-window limiter is refill_per_minute=0 for runs shorter than a
-minute; a fixed-window limiter can legitimately admit up to twice its limit around a window
-boundary (burst = 2 x rpm, refill 0).
+Completion prefixes and intervals wholly contained in short time windows give
+conservative lower bounds on admissions by those times. Client observations
+cannot recover exact server-side admission timestamps.
 """
 
-import re
+import heapq
+import math
 from dataclasses import dataclass, field
 
-_NUMBER = re.compile(r"^\d+(\.\d+)?$")
-_INTEGER = re.compile(r"^\d+$")
-MAX_RETRY_AFTER_SECONDS = 61.0  # a key can always send again within about a minute
+from loadtests.quota import plausible_quota, quota_number
 
 
 @dataclass(frozen=True)
@@ -31,10 +20,11 @@ class LimiterModel:
     slack: float = 2.0  # measurement tolerance, in requests
 
     def __post_init__(self):
-        if self.rpm <= 0:
-            raise ValueError("rpm must be positive")
-        if self.burst <= 0:
-            raise ValueError("burst must be positive")
+        values = (self.rpm, self.burst, self.refill_per_minute, self.slack)
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("model values must be finite")
+        if type(self.rpm) is not int or self.rpm <= 0 or self.burst <= 0 or self.burst != int(self.burst):
+            raise ValueError("rpm and integral burst must be positive")
         if self.refill_per_minute < 0 or self.slack < 0:
             raise ValueError("refill_per_minute and slack must not be negative")
 
@@ -48,7 +38,9 @@ class LimiterModel:
         )
 
     def max_admitted(self, window_seconds: float) -> float:
-        return self.burst + self.refill_per_minute / 60.0 * max(window_seconds, 0.0) + self.slack
+        # Redis floors its clock to milliseconds; round the elapsed duration up.
+        elapsed = math.ceil(max(window_seconds, 0.0) * 1000) / 1000
+        return self.burst + self.refill_per_minute / 60.0 * elapsed + self.slack
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,15 +51,58 @@ class Observation:
     started: float
     finished: float
     retry_after: str | None = None
-    remaining: str | None = None  # the "remaining requests" rate limit header, if any
+    remaining: str | None = None
+    limit: str | None = None
+    reset: str | None = None
+    error_code: str | None = None
+    error_type: str | None = None
 
 
-def observation_from_headers(status, started, finished, headers) -> Observation:
+def observation_from_headers(status, started, finished, headers, *, error_code=None, error_type=None):
     lowered = {str(key).lower(): str(value) for key, value in headers.items()}
-    remaining = next(
-        (v for k, v in lowered.items() if "ratelimit" in k and "remaining" in k), None
+    return Observation(
+        status, started, finished, lowered.get("retry-after"),
+        lowered.get("x-ratelimit-remaining"), lowered.get("x-ratelimit-limit"),
+        lowered.get("x-ratelimit-reset"), error_code, error_type,
     )
-    return Observation(status, started, finished, lowered.get("retry-after"), remaining)
+
+
+def quota_valid(obs, model):
+    # Live Locust verification uses the production unit-cost token bucket.
+    if model.refill_per_minute != model.rpm:
+        return False
+    burst, rate = int(model.burst), model.rpm
+    if quota_number(obs.limit) != burst:
+        return False
+    retry = quota_number(obs.retry_after) if obs.status == 429 else None
+    return plausible_quota(quota_number(obs.remaining), quota_number(obs.reset), retry, burst, rate)
+
+
+def short_window_violation(model, admitted, start):
+    """Find a conservative prefix or short-window violation, O(n log n).
+
+    A request is counted inside a smaller window only if its *entire* client
+    interval is contained in it. Bunched delayed replies alone are not proof.
+    """
+    ordered = sorted(admitted, key=lambda o: o.finished)
+    for i, obs in enumerate(ordered, 1):
+        bound = model.max_admitted(obs.finished - start)
+        if i > bound:
+            return f"over-admission in completion prefix: {i} admitted, bound {bound:.3f}"
+    for duration in (0.1, 1.0, 5.0):
+        starts = []
+        for obs in ordered:
+            heapq.heappush(starts, obs.started)
+            lower = obs.finished - duration
+            while starts and starts[0] < lower:
+                heapq.heappop(starts)
+            bound = model.max_admitted(duration)
+            if len(starts) > bound:
+                return (
+                    f"over-admission in {duration:g}s contained-request window: "
+                    f"{len(starts)} admitted, bound {bound:.3f}"
+                )
+    return None
 
 
 @dataclass
@@ -90,12 +125,6 @@ class KeyVerdict:
         return not self.problems
 
 
-def _valid_retry_after(value) -> bool:
-    if value is None or not _NUMBER.match(value.strip()):
-        return False
-    return 0 <= float(value) <= MAX_RETRY_AFTER_SECONDS
-
-
 def evaluate_key(label, model, observations, *, expect_limited) -> KeyVerdict:
     """Judge one key's requests. `expect_limited` is True for a key that was pushed past its
     limit, False for a key that stayed below it (any 429 is then a false rejection)."""
@@ -106,27 +135,29 @@ def evaluate_key(label, model, observations, *, expect_limited) -> KeyVerdict:
         verdict.problems.append("no requests were recorded for this key")
         return verdict
 
-    bad_retry_after = bad_remaining = 0
+    if any(not math.isfinite(o.started) or not math.isfinite(o.finished) or o.finished < o.started
+           for o in observed):
+        verdict.problems.append("invalid observation timestamps")
+        return verdict
+
+    bad_quota = invalid_rejections = 0
+    admitted_observations = []
     for obs in observed:
         if obs.status == 429:
+            if obs.error_code != "rate_limit_exceeded" or obs.error_type != "rate_limit_error":
+                invalid_rejections += 1
+                continue
             verdict.limited += 1
-            if not _valid_retry_after(obs.retry_after):
-                bad_retry_after += 1
-            if obs.remaining is not None and obs.remaining.strip() != "0":
-                bad_remaining += 1  # a rejected request must report 0 remaining
-        elif 200 <= obs.status < 300:
+        elif 200 <= obs.status < 300 or 500 <= obs.status < 600:
             verdict.admitted += 1
-        elif 500 <= obs.status < 600:
-            verdict.admitted += 1
-            verdict.provider_errors += 1
+            admitted_observations.append(obs)
+            if obs.status >= 500:
+                verdict.provider_errors += 1
         else:
             verdict.unexpected[obs.status] = verdict.unexpected.get(obs.status, 0) + 1
-        if (
-            obs.status != 429
-            and obs.remaining is not None
-            and not _INTEGER.match(obs.remaining.strip())
-        ):
-            bad_remaining += 1
+            continue
+        if not quota_valid(obs, model):
+            bad_quota += 1
 
     verdict.window_seconds = max(o.finished for o in observed) - min(o.started for o in observed)
     verdict.max_allowed = model.max_admitted(verdict.window_seconds)
@@ -137,9 +168,8 @@ def evaluate_key(label, model, observations, *, expect_limited) -> KeyVerdict:
             f"{count} {what}: the test is misconfigured or the gateway failed"
         )
     if verdict.provider_errors:
-        verdict.warnings.append(
-            f"{verdict.provider_errors} responses were 5xx (admitted, but the gateway or the "
-            "fake provider failed)"
+        verdict.problems.append(
+            f"{verdict.provider_errors} responses were 5xx: gateway or fake provider failure"
         )
 
     if verdict.admitted > verdict.max_allowed:
@@ -149,6 +179,11 @@ def evaluate_key(label, model, observations, *, expect_limited) -> KeyVerdict:
             f"(burst {model.burst:g} + {model.refill_per_minute:g}/min + slack {model.slack:g})"
         )
 
+    else:
+        violation = short_window_violation(model, admitted_observations, min(o.started for o in observed))
+        if violation:
+            verdict.problems.append(violation)
+
     if expect_limited:
         possible = min(verdict.total, model.burst)
         if verdict.admitted < possible - model.slack:
@@ -156,7 +191,7 @@ def evaluate_key(label, model, observations, *, expect_limited) -> KeyVerdict:
                 f"under-admission: only {verdict.admitted} requests were admitted, but a fresh "
                 f"key should admit its first {possible:g}"
             )
-        if verdict.total <= verdict.max_allowed:
+        if not verdict.limited or verdict.total <= verdict.max_allowed:
             verdict.problems.append(
                 f"inconclusive: only {verdict.total} requests were sent, and the limiter could "
                 f"legitimately admit {verdict.max_allowed:.0f}; send more load (more users or a "
@@ -168,15 +203,12 @@ def evaluate_key(label, model, observations, *, expect_limited) -> KeyVerdict:
             "stayed below its limit"
         )
 
-    if bad_retry_after:
+    if invalid_rejections:
+        verdict.problems.append(f"{invalid_rejections} unrelated or malformed HTTP 429 responses")
+    if bad_quota:
         verdict.problems.append(
-            f"{bad_retry_after} responses with status 429 had a missing or invalid Retry-After "
-            f"(a number from 0 to {MAX_RETRY_AFTER_SECONDS:g} is expected)"
-        )
-    if bad_remaining:
-        verdict.problems.append(
-            f"{bad_remaining} responses had an invalid rate limit remaining header "
-            "(a non-negative integer, and 0 on a 429)"
+            f"{bad_quota} responses had missing, malformed or inconsistent quota headers "
+            "(X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, Retry-After)"
         )
     return verdict
 

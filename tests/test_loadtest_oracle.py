@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -14,11 +15,17 @@ MODEL = LimiterModel.token_bucket(60, burst=10)  # 10 at once, then 60 per minut
 
 
 def ok(at=0.0, **kwargs):
-    return Observation(200, at, at, **kwargs)
+    defaults = {"remaining": "0", "limit": "10", "reset": "10"}
+    defaults.update(kwargs)
+    if "reset" not in kwargs and str(defaults["remaining"]).isdigit():
+        defaults["reset"] = str(max(1, 10 - int(defaults["remaining"])))
+    return Observation(200, at, at, **defaults)
 
 
-def limited(at=0.0, retry_after="3", remaining="0"):
-    return Observation(429, at, at, retry_after, remaining)
+def limited(at=0.0, retry_after="1", remaining="0", reset="10", **kwargs):
+    defaults = {"limit": "10", "error_code": "rate_limit_exceeded", "error_type": "rate_limit_error"}
+    defaults.update(kwargs)
+    return Observation(429, at, at, retry_after, remaining, reset=reset, **defaults)
 
 
 # ---------- two simulated limiters: a correct one and a racy one ----------
@@ -169,11 +176,11 @@ def test_unexpected_statuses_mean_a_broken_setup():
     assert "2 connection errors or timeouts" in text
 
 
-def test_server_errors_count_as_admitted_but_warn():
-    observed = [ok()] * 8 + [Observation(502, 0, 0)] * 2 + [limited()] * 100
+def test_server_errors_fail_even_when_admitted():
+    observed = [ok()] * 8 + [replace(ok(), status=502)] * 2 + [limited()] * 100
     verdict = evaluate_key("heavy", MODEL, observed, expect_limited=True)
     assert verdict.admitted == 10 and verdict.provider_errors == 2
-    assert verdict.ok and verdict.warnings
+    assert not verdict.ok and any("5xx" in problem for problem in verdict.problems)
 
 
 def test_no_observations_is_a_problem():
@@ -182,18 +189,20 @@ def test_no_observations_is_a_problem():
 
 # ---------- the 429 contract ----------
 @pytest.mark.parametrize(
-    "retry_after, valid",
-    [("1", True), ("0", True), ("2.5", True), ("60", True), (None, False), ("abc", False), ("120", False), ("-1", False)],
+    "retry_after,reset,valid",
+    [("1", "10", True), ("0", "10", False), ("2.5", "10", False),
+     ("6", "15", True), ("6", "10", False), (None, "10", False),
+     ("abc", "10", False), ("120", "10", False), ("-1", "10", False)],
 )
-def test_retry_after_must_be_a_sensible_number(retry_after, valid):
-    observed = [ok()] * 10 + [limited(retry_after=retry_after)] * 50
+def test_retry_after_must_be_positive_integer_consistent_with_reset(retry_after, reset, valid):
+    observed = [ok()] * 10 + [limited(retry_after=retry_after, reset=reset)] * 50
     verdict = evaluate_key("heavy", MODEL, observed, expect_limited=True)
     assert verdict.ok is valid, verdict.problems
 
 
 @pytest.mark.parametrize(
     "remaining, valid",
-    [(None, True), ("0", True), ("3", False), ("-1", False), ("abc", False)],
+    [(None, False), ("0", True), ("3", False), ("-1", False), ("abc", False)],
 )
 def test_remaining_must_be_zero_on_a_429(remaining, valid):
     observed = [ok()] * 10 + [limited(remaining=remaining)] * 50
@@ -226,3 +235,58 @@ def test_the_report_names_each_key_and_the_overall_result():
     assert "no server-side count" in report
     assert report.strip().endswith("RESULT: FAIL")
     assert render_report([passing]).strip().endswith("RESULT: PASS")
+
+@pytest.mark.parametrize("changes", [
+    {"limit": None}, {"limit": "9"}, {"limit": "10.0"},
+    {"remaining": None}, {"remaining": "10"}, {"remaining": "-1"},
+    {"reset": None}, {"reset": "0"}, {"reset": "2"}, {"reset": "16"},
+])
+def test_admitted_quota_requires_consistent_complete_headers(changes):
+    verdict = evaluate_key("light", MODEL, [replace(ok(), **changes)], expect_limited=False)
+    assert not verdict.ok
+    assert any("quota headers" in p for p in verdict.problems)
+
+
+def test_unrelated_provider_429_is_not_a_limiter_rejection():
+    verdict = evaluate_key("heavy", MODEL, [ok()] * 10 + [
+        limited(error_code="provider_rate_limited")
+    ] * 50, expect_limited=True)
+    assert not verdict.ok and verdict.limited == 0
+
+
+def test_late_rejection_cannot_hide_early_over_admission():
+    observed = [ok()] * 15 + [limited(60)] * 100
+    verdict = evaluate_key("heavy", MODEL, observed, expect_limited=True)
+    assert verdict.admitted <= verdict.max_allowed
+    assert any("completion prefix" in p for p in verdict.problems)
+
+
+def test_short_late_burst_detected_despite_valid_whole_and_prefix_bounds():
+    observed = [ok()] * 10 + [ok(40)] * 15 + [limited(60)] * 100
+    verdict = evaluate_key("heavy", MODEL, observed, expect_limited=True)
+    assert verdict.admitted <= verdict.max_allowed
+    assert any("contained-request window" in p for p in verdict.problems)
+
+
+def test_delayed_and_out_of_order_replies_do_not_imply_a_burst():
+    observed = [
+        replace(ok(float(at)), finished=20.0)
+        for at in range(20)
+    ] + [limited(20)] * 100
+    # Replies are bunched and input order may differ from admission order.
+    verdict = evaluate_key("heavy", MODEL, list(reversed(observed)), expect_limited=True)
+    assert verdict.ok, verdict.problems
+
+
+def test_nan_or_reversed_observation_is_rejected():
+    for observation in (replace(ok(), started=float("nan")), replace(ok(), started=1.0)):
+        verdict = evaluate_key("light", MODEL, [observation], expect_limited=False)
+        assert not verdict.ok
+
+
+def test_headers_extract_limit_and_reset_case_insensitively():
+    obs = observation_from_headers(200, 0, 1, {
+        "X-rATeLiMiT-LiMit": "10", "X-RateLimit-Remaining": "9", "X-RATELIMIT-RESET": "1",
+    })
+    assert obs.limit == "10" and obs.reset == "1"
+    assert evaluate_key("light", MODEL, [obs], expect_limited=False).ok

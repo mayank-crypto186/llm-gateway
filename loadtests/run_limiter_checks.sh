@@ -4,7 +4,7 @@
 # Needs: the stack running with the fake provider, and `locust` on the PATH
 # (activate .venv-loadtest first).
 set -u
-HOST="${1:-http://localhost:8000}"
+HOST="${1:-http://127.0.0.1:8000}"
 cd "$(dirname "$0")/.."
 status=0
 
@@ -14,7 +14,7 @@ run() {  # name, then locust arguments
   echo "=============================================================="
   echo "$name"
   echo "=============================================================="
-  locust -f loadtests/locustfile.py --headless --host "$HOST" "$@" || status=1
+  python -m locust -f loadtests/locustfile.py --headless --host "$HOST" "$@" || status=1
 }
 
 run "1. burst on one key (races, over-admission)"           -u 100 -r 100 -t 20s BurstUser

@@ -1,6 +1,7 @@
 services:
   app:
     environment:
+      LOADTEST_FAKE_ONLY: "true"
       GROQ_BASE_URL: http://fake-provider:9000/v1
       GEMINI_BASE_URL: http://fake-provider:9000/v1beta
       GROQ_API_KEY: fake-groq-only
