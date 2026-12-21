@@ -591,3 +591,149 @@ async def test_stream_settlement_deadline_does_not_replay(combined, monkeypatch,
     (row,) = combined.pool.rows
     record.assert_awaited_once_with(combined.key.id, row[15])
     assert await combined.tracker.spent(combined.key.id) == (row[15],) * 2
+
+
+# ---------- Groq metadata-only prefetch regressions ----------
+def _groq_event(*, choices, usage=None):
+    frame = {
+        "id": "chatcmpl-groq-review",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": MODELS[1],
+        "choices": choices,
+    }
+    if usage is not None:
+        frame["usage"] = usage
+    return "data: " + json.dumps(frame) + "\n\n"
+
+
+@asynccontextmanager
+async def _mock_groq_stream(monkeypatch, combined, events, *, fallback=False, done=True):
+    """Real Groq adapter; only its upstream HTTP transport is mocked."""
+    calls = []
+
+    def handle(request):
+        assert request.url == httpx.URL("https://groq.invalid/v1/chat/completions")
+        body = json.loads(request.content)
+        assert body["model"] == MODELS[1] and body["stream"] is True
+        calls.append(request)
+        text = "".join(events) + ("data: [DONE]\n\n" if done else "")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=text)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), trust_env=False) as upstream:
+        provider = GroqProvider(api_key="test-only", base_url="https://groq.invalid/v1", client=upstream)
+        monkeypatch.setattr(main.app.state, "providers", {
+            "groq": provider, "gemini": combined.primary,
+        })
+        targets = [Target(provider="groq", model=MODELS[1])]
+        if fallback:
+            targets.append(Target(provider="gemini", model=MODELS[0]))
+        monkeypatch.setattr(main.app.state, "router", SimpleNamespace(resolve=lambda _: targets))
+        yield calls
+
+
+@pytest.mark.parametrize("done,code", [
+    (True, "empty_response"),
+    (False, "stream_truncated"),
+])
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_groq_metadata_only_never_completes_or_settles(
+    combined, monkeypatch, done, code, fallback
+):
+    # Freeze the scheduled price lookup so the expected fallback cost is stable.
+    monkeypatch.setattr("app.pricing._utc_today", lambda: datetime(2026, 12, 19).date())
+    # Nonzero metadata makes accidental successful accounting detectable.
+    metadata = _groq_event(choices=[], usage={
+        "prompt_tokens": 500, "completion_tokens": 200, "total_tokens": 700,
+    })
+    record = AsyncMock(wraps=combined.tracker.record)
+    monkeypatch.setattr(combined.tracker, "record", record)
+    async with _mock_groq_stream(
+        monkeypatch, combined, [metadata], fallback=fallback, done=done
+    ) as calls:
+        response = await combined.client.post(PATH, json={**BODY, "stream": True})
+        assert len(calls) == 1
+
+    await combined.writer.stop()
+    (row,) = combined.pool.rows
+    assert row[3] == response.headers["x-request-id"]
+    assert row[9] is True
+
+    if fallback:
+        assert response.status_code == 200
+        assert response.headers["x-gateway-provider"] == "gemini"
+        assert response.headers["x-gateway-model"] == MODELS[0]
+        assert response.headers["x-gateway-fallbacks"] == "1"
+        assert response.text.endswith("data: [DONE]\n\n")
+        assert "Hello" in response.text and "chatcmpl-groq-review" not in response.text
+        combined.primary.stream.assert_called_once()
+        assert row[5:8] == ("gemini", MODELS[0], "ok")
+        assert row[10] == 1
+        assert row[11:15] == (5, 2, 7, "provider")
+        assert row[15] == Decimal("0.0000112500")
+        record.assert_awaited_once_with(combined.key.id, row[15])
+        assert await combined.tracker.spent(combined.key.id) == (row[15],) * 2
+    else:
+        assert response.status_code == 502
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json()["error"]["code"] == code
+        assert "[DONE]" not in response.text
+        combined.primary.stream.assert_not_called()
+        assert row[5] == "groq"
+        assert row[7:9] == ("error", code)
+        assert row[11:16] == (0, 0, 0, None, None)
+        record.assert_not_called()
+        assert await combined.tracker.spent(combined.key.id) == (Decimal(0),) * 2
+
+
+@pytest.mark.parametrize("newer_at", [None, "before_choice", "first_choice", "after_finish"])
+async def test_groq_prefetched_metadata_is_retained_without_leaking(
+    combined, monkeypatch, newer_at
+):
+    initial = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+    newer = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+    incomplete = {"total_tokens": 999}
+    events = [
+        _groq_event(choices=[], usage=initial),
+        _groq_event(choices=[], usage=incomplete),
+        _groq_event(
+            choices=[{"index": 0, "delta": {"content": "Hello"}}],
+            usage=newer if newer_at == "first_choice" else None,
+        ),
+        _groq_event(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+    ]
+    if newer_at == "before_choice":
+        events.insert(1, _groq_event(choices=[], usage=newer))
+    if newer_at == "after_finish":
+        events.append(_groq_event(choices=[], usage=newer))
+    events.append(_groq_event(choices=[], usage=incomplete))
+
+    record = AsyncMock(wraps=combined.tracker.record)
+    monkeypatch.setattr(combined.tracker, "record", record)
+    async with _mock_groq_stream(monkeypatch, combined, events) as calls:
+        response = await combined.client.post(PATH, json={**BODY, "stream": True})
+        assert len(calls) == 1
+
+    assert response.status_code == 200
+    assert response.headers["x-gateway-provider"] == "groq"
+    assert response.headers["x-gateway-fallbacks"] == "0"
+    frames = [line.removeprefix("data: ") for line in response.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1] == "[DONE]"
+    chunks = [json.loads(frame) for frame in frames[:-1]]
+    assert len(chunks) == 2
+    assert chunks[0]["choices"][0]["delta"]["content"] == "Hello"
+    assert chunks[1]["choices"][0]["finish_reason"] == "stop"
+    assert all("usage" not in chunk and chunk["choices"] for chunk in chunks)
+
+    await combined.writer.stop()
+    (row,) = combined.pool.rows
+    assert row[3] == response.headers["x-request-id"]
+    assert row[5:10] == ("groq", MODELS[1], "ok", None, True)
+    assert row[10] == 0 and row[14] == "provider"
+    expected = (5, 2, 7) if newer_at is None else (7, 3, 10)
+    assert row[11:14] == expected
+    cost = Decimal("0.0000015700") if newer_at is None else Decimal("0.0000022700")
+    assert row[15] == cost
+    record.assert_awaited_once_with(combined.key.id, cost)
+    assert await combined.tracker.spent(combined.key.id) == (cost,) * 2
