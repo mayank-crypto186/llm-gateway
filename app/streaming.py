@@ -268,7 +268,7 @@ async def stream_response(
     )
 
     async def open_stream(target: Target):
-        """Open a provider stream and obtain its first chunk."""
+        """Open a provider stream and obtain its first client-facing chunk."""
 
         provider = providers[target.provider]
 
@@ -276,6 +276,7 @@ async def stream_response(
             """Track provider health for the entire stream lifecycle."""
 
             received = False
+            pending_usage: Usage | None = None
 
             async with health.track(target.provider):
                 agen = provider.stream(
@@ -286,7 +287,25 @@ async def stream_response(
 
                 try:
                     async for chunk in agen:
-                        received = True
+                        if not received:
+                            # SSE hides empty-choice metadata frames. Do not
+                            # let one commit the response before a real chunk
+                            # arrives, or bypass empty-stream fallback.
+                            if not chunk.choices:
+                                if provider_usage_reported(chunk.usage):
+                                    pending_usage = chunk.usage
+                                continue
+
+                            # Carry the latest valid prefetch metadata into
+                            # accounting without exposing it in the SSE body.
+                            # Usage on this newer chunk takes priority.
+                            if (
+                                pending_usage is not None
+                                and not provider_usage_reported(chunk.usage)
+                            ):
+                                chunk = chunk.model_copy(update={"usage": pending_usage})
+                            pending_usage = None
+                            received = True
                         yield chunk
 
                     if not received:
