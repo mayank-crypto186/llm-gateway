@@ -188,7 +188,7 @@ async def test_redirect_is_never_followed(status):
         return httpx.Response(status, headers={"location": "https://example.com/"})
 
     args = verify.parse_args(["--limit", "1", "--requests", "1", "--concurrency", "1"])
-    assert await verify.run(args, "marker", transport=httpx.MockTransport(handle)) == verify.FAIL
+    assert await verify.run(args, "marker", transport=httpx.MockTransport(handle), clock=lambda: 0) == verify.FAIL
     assert calls == ["127.0.0.1"]
 
 
@@ -252,5 +252,5 @@ def test_prompt_failure_is_safe(monkeypatch, capsys, failure):
 
 @pytest.mark.parametrize("elapsed_ns", [-1, -999999, -1000000])
 def test_negative_completion_time_is_invalid(elapsed_ns):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"^Elapsed time cannot be negative$"):
         completion_bound(60, 60, elapsed_ns)
