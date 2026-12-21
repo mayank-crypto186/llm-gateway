@@ -268,7 +268,12 @@
 - [x] All 66 cumulative load-test keys revoked; zero active keys.
 - [x] Three existing dependency deprecation warnings documented.
 - [x] Usage-count discrepancy and testing limitations documented.
-- [ ] Final integration changes committed and pushed to PR #40.
-- [ ] GitHub Actions CI passed for the updated PR.
-- [ ] Teammate approval received.
-- [ ] Pull request merged into main.
+- [x] PR #40 received teammate approval and merged into main.
+- [x] PR #39 merged the deterministic verifier regressions into main.
+
+### Week 3 Day 6 — Combined review
+
+- [x] PR #41 merged the review notes and guide into main.
+- [ ] PR #42 is awaiting re-review and merge.
+- At `bf8747d`, the reviewer reported 1,243 local passes including the PostgreSQL admin test, plus 223 focused Docker passes. GitHub Actions had no configured workflows and no runs for that commit.
+- Concurrent requests can exceed soft budgets. PostgreSQL usage logging and Redis settlement are independent, best-effort operations. See [accounting limitations](contracts.md).

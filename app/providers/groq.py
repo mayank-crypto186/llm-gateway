@@ -29,7 +29,12 @@ def _stream_chunk(data: str) -> ChatCompletionChunk:
     if not isinstance(extra, dict) or extra.get("usage") is None:
         return chunk
 
-    nested = Usage.model_validate(extra["usage"])
+    try:
+        nested = Usage.model_validate(extra["usage"])
+    except ValidationError:
+        # Optional metadata must not invalidate an otherwise valid chunk.
+        logging.getLogger(__name__).warning("Ignoring malformed nested Groq usage")
+        return chunk
     if not provider_usage_reported(nested):
         return chunk
     # The standard representation wins when both are complete. Never sum them.

@@ -1,3 +1,5 @@
+> **Historical archive.** These Day 3 installation notes and results describe an earlier revision. For current setup and verification, see [README.md](README.md) and the [weekly tracker](docs/WEEKLY_TRACKER.md).
+
 # Week 3 Day 3 — Person A review corrections
 
 Base: the seven Python files provided from the merged Person A branch (797 passing tests before changes). Only the six changed application files and two new regression test modules are included. The merged app/main.py is unchanged.

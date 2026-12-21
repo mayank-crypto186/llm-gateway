@@ -193,10 +193,55 @@ async def test_groq_stream_usage_layouts(layout, caplog):
 
 
 @pytest.mark.parametrize("invalid", [True, -1, 1.5, "2", None])
-async def test_groq_rejects_invalid_nested_counts(invalid):
-    event = dict(id="chat", model="test", created=1, choices=[],
+@pytest.mark.parametrize("top", [None, {"prompt_tokens": 5}, {
+    "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
+    "prompt_tokens_details": {"cached_tokens": 1},
+}])
+async def test_groq_ignores_invalid_nested_counts(invalid, top, caplog):
+    event = dict(id="chat", model="test", created=1,
+                 choices=[{"delta": {"content": "hi"}, "finish_reason": "stop"}],
                  x_groq={"usage": {"prompt_tokens": 5, "completion_tokens": invalid}})
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=sse_body(event)))
+    if top is not None:
+        event["usage"] = top
+    body = sse_body(event) + b"data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        source = GroqProvider(api_key="test", client=client).stream(stream_req())
+        summaries = []
+        output = [s async for s in sse_stream(await anext(source), source, usage_hook=summaries.append)]
+    assert output[-1] == "data: [DONE]\n\n"
+    assert "usage" not in output[0] and "x_groq" not in output[0]
+    (summary,) = summaries
+    assert summary.text == "hi" and summary.outcome == "completed"
+    assert summary.usage == (Usage(**top) if top and "completion_tokens" in top else None)
+    assert "Ignoring malformed nested Groq usage" in caplog.text
+
+
+@pytest.mark.parametrize("nested", [{}, {"prompt_tokens": 5}, {"total_tokens": 7},
+                                     {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 8},
+                                     {"prompt_tokens": 5, "completion_tokens": 2,
+                                      "prompt_tokens_details": {"cached_tokens": 3}}])
+async def test_groq_preserves_complete_top_usage(nested):
+    top = dict(prompt_tokens=5, completion_tokens=2, total_tokens=7,
+               prompt_tokens_details={"cached_tokens": 0})
+    event = dict(id="chat", model="test", created=1, choices=[{"delta": {"content": "hi"}}],
+                 usage=top, x_groq={"usage": nested})
+    body = sse_body(event) + b"data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        provider = GroqProvider(api_key="test", client=client)
+        (result,) = [item async for item in provider.stream(stream_req())]
+    assert result.usage == Usage(**top)
+
+
+@pytest.mark.parametrize("body", [
+    b"data: {broken\n\n",
+    sse_body({"id": "chat", "model": "test", "created": 1, "choices": [],
+              "usage": {"prompt_tokens": -1},
+              "x_groq": {"usage": {"prompt_tokens": 5, "completion_tokens": 2}}}),
+])
+async def test_groq_rejects_invalid_json_or_top_level_usage(body):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
     async with httpx.AsyncClient(transport=transport) as client:
         source = GroqProvider(api_key="test", client=client).stream(stream_req())
         with pytest.raises(ProviderError) as exc:
