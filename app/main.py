@@ -3,6 +3,7 @@ import math
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 
+import httpx
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from redis.asyncio import Redis
@@ -19,7 +20,8 @@ from app.logging_setup import setup_logging
 from app.middleware import RequestIDMiddleware
 from app.pricing import calculate_cost, format_usd, load_prices, log_unpriced
 from app.provider_health import HealthTracker
-from app.providers.base import ProviderError
+from app.providers.base import ProviderError, make_timeout
+from app.loadtest_safety import require_fake_loadtest, validate_fake_settings
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.ratelimit import FailOpenRateLimiter, TokenBucketLimiter
@@ -55,6 +57,7 @@ async def lifespan(app: FastAPI):
         app.state.rate_limiter = None
         app.state.breaker_store = None
         app.state.usage_logger = None
+        app.state.loadtest_fake_only = False
 
         # An absent Redis attribute denotes an unconfigured client.
         if hasattr(app.state, "redis"):
@@ -62,6 +65,7 @@ async def lifespan(app: FastAPI):
 
     # Prevent stale runtime references across application lifecycles.
     clear_runtime_state()
+    validate_fake_settings(settings)
     if not settings.budget_fail_open and not settings.redis_url.strip():
         raise ValueError("BUDGET_FAIL_OPEN=false requires a configured REDIS_URL")
 
@@ -108,16 +112,28 @@ async def lifespan(app: FastAPI):
             app.state.breaker_store = InMemoryBreakerStore()
 
         # Register provider cleanup immediately after initialization.
-        groq = GroqProvider()
-        cleanup.push_async_callback(groq.aclose)
+        def make_provider(cls):
+            if settings.loadtest_fake_only:
+                # Disable environment proxies and redirects for the fake-only path.
+                client = httpx.AsyncClient(
+                    timeout=make_timeout(), trust_env=False, follow_redirects=False
+                )
+                cleanup.push_async_callback(client.aclose)
+                return cls(client=client)
+            provider = cls()
+            cleanup.push_async_callback(provider.aclose)
+            return provider
 
-        gemini = GeminiProvider()
-        cleanup.push_async_callback(gemini.aclose)
+        groq = make_provider(GroqProvider)
+        gemini = make_provider(GeminiProvider)
 
         app.state.providers = {
             "groq": groq,
             "gemini": gemini,
         }
+
+        app.state.loadtest_fake_only = settings.loadtest_fake_only
+        cleanup.callback(setattr, app.state, "loadtest_fake_only", False)
 
         # Load model routing configuration.
         app.state.router = load_router(
@@ -207,6 +223,7 @@ async def chat_completions(
     response: Response,
     api_key: ApiKey = Depends(require_budgeted_key),
 ):
+    require_fake_loadtest(request)
     # Stream cost calculation must also work when the usage writer is disabled.
     ctx = None
     budget = getattr(request.app.state, "budget_tracker", None)

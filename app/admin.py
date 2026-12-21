@@ -23,6 +23,7 @@ from app.admin_store import (
     UnsupportedFieldError,
 )
 from app.config import settings
+from app.loadtest_safety import PROTOCOL, verify_fake_provider
 from app.security import display_prefix, generate_api_key, hash_api_key  # display_prefix: your function's name
 
 logger = logging.getLogger("gateway.admin")
@@ -221,6 +222,15 @@ def usage_out(usage: KeyUsage, day_start: datetime, month_start: datetime) -> di
 router = APIRouter(prefix="/admin", include_in_schema=False, dependencies=[Depends(require_admin)])
 
 KeyId = Annotated[str, Path(min_length=1, max_length=64)]
+
+
+@router.get("/loadtest/preflight")
+async def loadtest_preflight(request: Request, response: Response, model: str = Query(min_length=1)):
+    if not await verify_fake_provider(request.app.state, model):
+        raise AdminError(503, "loadtest_not_safe", "Fake-only load-test preflight failed", "api_error")
+    response.headers["Cache-Control"] = "no-store"
+    return {"fake_only": True, "protocol": PROTOCOL, "model": model}
+
 
 
 @router.post("/keys", status_code=201, response_model=CreatedKeyOut)

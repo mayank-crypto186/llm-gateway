@@ -692,3 +692,89 @@ record rejection.
 - Disabled-by-default behavior: passed.
 - Raw key leakage check: zero matches.
 - Usage inspection verified with a logged failed request.
+
+### Week 3 Day 5 — Initial Live Concurrency Verification (Before Review Fixes)
+
+Test environment: Locust 2.48.0, Python 3.12.5, fake-provider
+stack, real Redis and PostgreSQL.
+
+All five live concurrency scenarios passed.
+
+| Scenario | Sent | Admitted | Rate-limited | Result |
+|---|---:|---:|---:|---|
+| Burst | 14,014 | 78 | 13,936 | PASS |
+| Steady | 150 | 150 | 0 | PASS |
+| Isolation | 22,666 | 269 | 22,397 | PASS |
+| Two instances | 13,978 | 79 | 13,899 | PASS |
+| Small rate limit | 13,850 | 13 | 13,837 | PASS |
+| Total | 64,658 | 589 | 64,069 | PASS |
+
+### Correctness findings
+
+- No over-admission observed in the tested scenarios.
+- No false rate-limit rejections observed for paced keys.
+- Per-key isolation verified.
+- Shared Redis enforcement verified across two gateway instances.
+- PostgreSQL usage counts matched admitted requests.
+- All 30 temporary test keys were revoked.
+- No active load-test keys remained.
+- Automated scenario runner exited with code 0.
+
+### Limitations
+
+Locust reported CPU utilization above 90% during two-instance
+testing. These results establish observed correctness under the
+tested workloads, rather than production performance benchmarks.
+
+The tests do not prove the absence of every possible concurrency
+race. Concurrent monetary budget enforcement remains outside
+the current test scope.
+
+### Week 3 Day 5 — Final Integration and Review Verification
+
+#### Final integration and review verification
+
+Integrated the Locust load-testing implementation with the
+deterministic rate-limiter concurrency tests.
+
+Review fixes include Docker test-stage integration, unified
+load-test documentation, verified API-key revocation,
+fake-provider preflight and fail-closed request guards,
+quota-header validation, and completion-prefix and
+short-window admission checks.
+
+Validation:
+- Full local regression: 1,210 passed, 0 failed, 0 skipped.
+- Focused Day 5 tests: 202 passed locally and inside Docker.
+- Real PostgreSQL integration passed.
+- Docker test-stage build and test collection passed.
+- No unwanted Python bytecode caches in /srv.
+- Positive and negative fake-provider preflight tests passed.
+- Single-instance load tests: 26,677 requests, 496 admitted,
+  26,181 rate-limited.
+- Multi-instance load tests: 32,940 requests, 497 admitted,
+  32,443 rate-limited.
+- All six Locust scenarios passed with exit code 0.
+- All 36 temporary keys created during final integration
+  testing were successfully revoked.
+- All 66 cumulative load-test keys were revoked;
+  zero remained active.
+
+| Environment | Sent | Admitted | Rate-limited | Result |
+|---|---:|---:|---:|---|
+| Single-instance | 26,677 | 496 | 26,181 | PASS |
+| Multi-instance | 32,940 | 497 | 32,443 | PASS |
+| Total | 59,617 | 993 | 58,624 | PASS |
+
+Limitations:
+- One multi-instance scenario recorded 89 PostgreSQL usage
+  rows against 88 client-observed admissions, within the
+  diagnostic tolerance.
+- Client-observed timings cannot establish exact server-side
+  admission timestamps.
+- Results demonstrate observed correctness rather than
+  proof of race freedom or production performance.
+- Concurrent budget accounting is covered by deterministic
+  tests, but monetary budget enforcement remains soft under
+  concurrency and does not guarantee a strict spending cap.
+- Three existing dependency deprecation warnings remain.

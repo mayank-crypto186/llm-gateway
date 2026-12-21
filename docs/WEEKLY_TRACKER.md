@@ -233,3 +233,42 @@
 - [x] Real PostgreSQL integration test
 - [x] Live Docker verification
 - [x] Raw key leakage check
+
+### Week 3 Day 5 — Person A
+
+#### Initial implementation and verification
+
+- [x] Separate Locust environment configured.
+- [x] Token-bucket correctness oracle implemented.
+- [x] Burst, steady and isolation scenarios implemented.
+- [x] 33 correctness-oracle regression tests passed.
+- [x] All five initial live concurrency scenarios passed.
+- [x] 64,658 observed requests across five load tests.
+- [x] Two-instance shared Redis verification completed.
+- [x] All 30 initial temporary API keys revoked.
+- [x] Initial regression suite: 1,041 passed, 0 skipped.
+- [x] Real PostgreSQL admin integration test passed.
+- [x] Pull request #40 submitted.
+
+#### Final integration and review verification
+
+- [x] Integrated Person A and Person B load-test implementations.
+- [x] Implemented all requested review fixes.
+- [x] Full regression suite: 1,210 passed, 0 failures, 0 skipped.
+- [x] Focused local and Docker tests: 202 passed each.
+- [x] Real PostgreSQL integration verified.
+- [x] Docker test build, collection and file inventory verified.
+- [x] Fake-provider safety and authentication verified.
+- [x] API-key revocation and cleanup verified.
+- [x] Rate-limit header validation verified.
+- [x] Improved concurrency detection verified.
+- [x] All six single-instance and multi-instance scenarios passed.
+- [x] 59,617 requests tested: 993 admitted, 58,624 rate-limited.
+- [x] All 36 newly created test keys revoked.
+- [x] All 66 cumulative load-test keys revoked; zero active keys.
+- [x] Three existing dependency deprecation warnings documented.
+- [x] Usage-count discrepancy and testing limitations documented.
+- [ ] Final integration changes committed and pushed to PR #40.
+- [ ] GitHub Actions CI passed for the updated PR.
+- [ ] Teammate approval received.
+- [ ] Pull request merged into main.
