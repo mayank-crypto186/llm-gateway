@@ -284,29 +284,122 @@
 
 ### Week 3 Day 7 — Joint release preparation (Person A and Person B)
 
-Verification recorded on 2026-12-22 against merged main (`3a051f6`).
-The release tag is not created yet; final merged-commit verification is required.
+Verification recorded on 2026-12-22 against merged main
+(`3a051f6`). The technical joint acceptance checks have passed.
+The release tag has not yet been created.
+
+#### Integration and regression verification
 
 - [x] Week 3 implementation and reciprocal reviews integrated (PRs #30–42).
 - [x] Person A: provider token accounting, pricing, usage logging, Admin API and load-test scenarios.
-- [x] Person B: Redis rate limiting, daily/monthly budget enforcement, and deterministic limiter concurrency verification.
+- [x] Person B: Redis rate limiting, daily/monthly budget enforcement and deterministic limiter concurrency verification.
 - [x] Prior release tags v0.1 and v0.2 verified locally and remotely.
-- [x] Main regression suite: 1,260 passed, 0 failed, 0 skipped in 175.94 s; three dependency warnings.
-- [x] Real PostgreSQL integration enabled; compileall, Pyflakes, test collection and whitespace checks passed; no nested test functions found.
-- [x] Fresh clone at the same commit, new Compose volumes, fake-provider startup, health/readiness, admin authentication and fake-only preflight passed.
-- [x] Four basic smoke checks passed; separate feature checks verified chat (including streaming), cost and usage accounting, 429/Retry-After, daily/monthly HTTP 402 and key revocation.
-- [x] All three single-instance and all three two-instance Locust scenarios passed; exit code 0 for each runner.
-- [x] Single-instance: 28,230 observed requests; 496 admitted and 27,734 rate-limited.
-- [x] Two instances: 34,014 observed requests; 496 admitted and 33,518 rate-limited.
-- [x] Total Day 7 load test results: 62,244 observed requests; 992 admitted and 61,252 rate-limited.
-- [x] Server-side usage counts matched observed admissions for every Day 7 scenario; both gateways served traffic.
-- [x] All 36 new Locust keys and four separate feature-test keys revoked.
-- [x] `.env` ignored and untracked; initial heuristic secret scan returned no matches.
-- [x] Release preparation changes: API metadata 0.3.0, README, configuration example and [v0.3 release notes](releases/v0.3.md).
-- [ ] Confirm outstanding PRs and agree with Person B on documented limitations and deferred issues.
-- [ ] Test release preparation branch; open PR and obtain Person B approval.
-- [ ] Merge release PR and re-run the complete regression suite on the exact final main commit.
-- [ ] Create and push one annotated v0.3 tag, verify a fresh tagged clone and publish the GitHub release.
+- [x] Main regression suite: 1,260 passed, 0 failed, 0 skipped in 175.94 s.
+- [x] Release preparation branch regression: 1,260 passed, 0 failed, 0 skipped in 165.79 s.
+- [x] Independent fresh-clone regression: 1,260 passed, 0 failed, 0 skipped in 167.27 s.
+- [x] Real PostgreSQL integration test passed.
+- [x] Python compilation, Pyflakes, test collection and whitespace checks passed.
+- [x] Three existing dependency deprecation warnings documented.
 
-The Day 7 load tests measure correctness, not production throughput or strict
-budget guarantees. See the release notes for limitations and follow-ups.
+#### Clean-clone verification
+
+- [x] Fresh clone of merged main (`3a051f6`) completed.
+- [x] Fresh Python virtual environment and dependency installation successful.
+- [x] Docker Compose build and startup successful with new volumes.
+- [x] Gateway, fake provider, Redis and PostgreSQL services healthy.
+- [x] Health and readiness endpoints verified.
+- [x] Admin authentication returned HTTP 200.
+- [x] Fake-provider safety preflight verified.
+- [x] Four basic smoke checks passed; optional authenticated smoke check skipped.
+- [x] Separate authenticated feature tests verified chat, streaming, cost calculation, usage logging and key revocation.
+
+#### Live concurrency and load verification
+
+- [x] All three single-instance and all three two-instance Locust scenarios passed.
+- [x] Both automated scenario runners exited with code 0.
+- [x] Single-instance: 28,230 requests, 496 admitted and 27,734 rate-limited.
+- [x] Two instances: 34,014 requests, 496 admitted and 33,518 rate-limited.
+- [x] Total Locust results: 62,244 requests, 992 admitted and 61,252 rate-limited.
+- [x] PostgreSQL usage counts matched observed admissions for every reported Day 7 scenario.
+- [x] Traffic verified across both gateway instances.
+- [x] All 36 temporary Locust keys and four separate feature-test keys revoked.
+
+#### Joint acceptance — rate limiting and budget enforcement
+
+- [x] Temporary API key configured with a rate limit of 5 requests/minute and a daily budget of $0.01.
+- [x] Six concurrent chat requests produced five HTTP 200 responses and one HTTP 429 response.
+- [x] X-RateLimit-Limit verified: 5.
+- [x] X-RateLimit-Remaining verified: 0.
+- [x] X-RateLimit-Reset verified: 60 seconds.
+- [x] Retry-After verified: 12 seconds.
+- [x] HTTP 402 budget rejection verified after waiting for a rate-limit token to refill.
+- [x] X-Budget-Reset verified: 2026-12-23T00:00:00+00:00.
+- [x] Daily budget remaining verified: $0.000000.
+- [x] Five successful requests produced five priced PostgreSQL usage records.
+- [x] HTTP response cost total: $0.0113437500.
+- [x] PostgreSQL usage spend: $0.0113437500.
+- [x] Redis daily spend: $0.0113437500.
+- [x] Redis monthly spend: $0.0113437500.
+- [x] All four accounting values matched exactly.
+- [x] Rejected requests were not charged.
+- [x] Temporary joint acceptance key successfully revoked.
+- [x] All joint acceptance checks passed with exit code 0.
+
+#### Independent limiter verifier
+
+- [x] Fresh temporary key configured with a 5 RPM quota.
+- [x] 100 requests executed with 50 concurrent workers.
+- [x] Five requests admitted and 95 rate-limited.
+- [x] Expected admission range: 5–5.
+- [x] Execution time: 0.475 seconds.
+- [x] Limiter verifier returned PASS with exit code 0.
+- [x] Temporary verifier key successfully revoked.
+
+Actual verifier output:
+
+    requests=100 concurrency=50 elapsed=0.475s
+    admitted=5 rejected=95 expected=5..5
+    PASS
+
+#### Documentation and release preparation
+
+- [x] API metadata version updated to 0.3.0.
+- [x] README updated with Week 3 features and configuration instructions.
+- [x] Missing configuration settings added to `.env.example`.
+- [x] Detailed [v0.3 release notes](releases/v0.3.md) prepared.
+- [x] `.env` ignored and untracked; initial heuristic secret scan returned no matches.
+- [x] Release preparation branch created and regression-tested.
+- [x] Release preparation PR submitted.
+- [x] Requested live joint acceptance verification completed.
+- [ ] README feature checklist and Traffic control section updated with final acceptance evidence.
+- [ ] Release notes updated with final joint acceptance results.
+- [ ] Final documentation changes committed and pushed to the existing release PR.
+- [ ] Acceptance evidence attached to the release PR.
+- [ ] Person B re-review and approval received.
+- [ ] Outstanding PRs and deferred limitations reviewed.
+- [ ] Release preparation PR merged into main.
+- [ ] Complete regression suite passed on the exact final main commit.
+- [ ] Annotated v0.3 tag created and pushed.
+- [ ] Fresh tagged clone verified.
+- [ ] GitHub v0.3 Release published.
+
+#### Documented limitations
+
+- Monetary budgets remain soft limits. The joint acceptance
+  test recorded $0.0113437500 against a daily budget of $0.01.
+  Subsequent requests were correctly rejected with HTTP 402.
+- PostgreSQL usage logging and Redis settlement remain
+  independent, best-effort operations.
+- Client-observed admission timing cannot prove the absence
+  of every possible server-side race.
+- Multi-instance access-log totals differed from client-observed
+  request counts by 56 entries; the difference remains unexplained.
+- Local load tests demonstrate observed correctness rather than
+  production throughput or strict spending guarantees.
+- Live upstream Gemini and Groq behavior was not verified by
+  the fake-provider acceptance tests.
+- Three existing dependency deprecation warnings remain.
+- GitHub Actions CI was not configured during the recorded review.
+
+See the [v0.3 release notes](releases/v0.3.md) for detailed
+verification results, upgrade requirements and follow-ups.

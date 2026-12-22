@@ -16,11 +16,15 @@ not a production-hardened billing service.
 - [x] PostgreSQL-backed API key management
 - [x] Docker Compose setup
 - [x] Retries, ordered model fallback, provider health and circuit breakers
-- [x] Redis-backed per-key rate limiting and daily/monthly soft budgets
+- [x] Redis-backed per-key token-bucket rate limiting
+- [x] HTTP 429 responses and rate-limit headers
+- [x] Daily/monthly soft budgets with HTTP 402 and reset headers
 - [x] Provider-reported token accounting, estimated fallback and model pricing
 - [x] Asynchronous PostgreSQL usage records for chat requests, including streaming
 - [x] Admin API for key creation, listing, inspection and revocation
 - [x] Fake-provider testing and concurrency/load-test tools
+- [x] Single-instance and multi-instance load verification
+- [x] Live rate-limit, budget and accounting acceptance verification
 - [x] Automated test suite
 
 ## Prerequisites
@@ -271,7 +275,7 @@ Add `"stream": true` to the chat completion request body and use `curl -N` to vi
   `GET /v1/providers/status` requires a gateway key and reports observed
   provider health and breaker state.
 
-## Traffic control and accounting
+## Traffic control
 
 - Authenticated `/v1/models` and chat requests share each key's Redis token
   bucket. Capacity starts at the configured requests per minute and refills
@@ -300,6 +304,68 @@ Add `"stream": true` to the chat completion request body and use `curl -N` to vi
 
 See [contracts](docs/contracts.md) and [release notes](docs/releases/v0.3.md)
 for edge cases and limitations.
+
+### Live limiter verification
+
+Verified on 2026-12-22 against merged main (`3a051f6`)
+using an isolated local fake-provider stack with real Redis
+and PostgreSQL.
+
+Use a fresh temporary API key configured with a limit of
+5 requests per minute. Provide the key through the verifier's
+hidden prompt and revoke it after verification.
+
+```bash
+python -m loadtests.verify_limiter \
+  --url http://127.0.0.1:8000 \
+  --limit 5 \
+  --requests 100 \
+  --concurrency 50
+```
+
+Actual verification output:
+
+```text
+requests=100 concurrency=50 elapsed=0.475s
+admitted=5 rejected=95 expected=5..5
+PASS
+```
+
+The temporary verification key was successfully revoked.
+
+### Joint rate-limit and budget acceptance
+
+A temporary API key was configured with a rate limit of
+5 requests per minute and a daily budget of $0.01.
+
+| Check | Observed result |
+|---|---|
+| Successful requests | 5 (HTTP 200) |
+| Rate-limited requests | 1 (HTTP 429) |
+| X-RateLimit-Limit | 5 |
+| X-RateLimit-Remaining | 0 |
+| X-RateLimit-Reset | 60 seconds |
+| Retry-After on HTTP 429 | 12 seconds |
+| Budget rejection after token refill | HTTP 402 |
+| X-Budget-Reset | 2026-12-23T00:00:00+00:00 |
+| Daily budget remaining | $0.000000 |
+| Response cost total | $0.0113437500 |
+| PostgreSQL usage records | 5 |
+| PostgreSQL spend | $0.0113437500 |
+| Redis daily spend | $0.0113437500 |
+| Redis monthly spend | $0.0113437500 |
+| Rejected requests charged | No |
+| Temporary key revoked | Yes |
+
+All joint acceptance checks passed with exit code 0.
+
+The observed spend exceeded the configured budget by
+$0.00134375, consistent with the documented soft-budget
+behavior. Subsequent requests were rejected with HTTP 402.
+
+These tests demonstrate observed correctness in an isolated
+local environment, not strict concurrent spending guarantees
+or production performance benchmarks.
 
 ## Configuration
 
