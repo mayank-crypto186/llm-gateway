@@ -639,15 +639,17 @@ record rejection.
 
 - New regression tests: 74 passed.
 - Existing focused regression tests: 156 passed.
-- Full regression suite: 891 passed, 0 failures,
-  3 existing dependency deprecation warnings.
+- Day 3 regression suites: 871 passed on the usage branch and 891 passed
+  in later branch verification. Both runs reported 0 failures.
+  Three existing dependency deprecation warnings were recorded.
 - Docker startup and readiness verified.
 - PostgreSQL token constraint installed successfully.
 - Negative token insertion rejected.
 - Zero invalid historical usage records.
 - Successful streaming and non-streaming requests recorded in PostgreSQL.
 - Non-streaming Redis spend settlement verified.
-- Streaming Redis settlement remains deferred.
+- Streaming Redis settlement was deferred in Day 3 verification. The
+  integrated behavior is documented in the chat budget contract.
 
 ## Week 3 Day 4 — Admin API
 
@@ -679,8 +681,8 @@ record rejection.
 - Usage analytics may lag behind live request processing.
 - Redis budget enforcement and PostgreSQL usage analytics
   remain separate systems.
-- Existing streaming budget settlement limitations remain
-  unchanged.
+- Admin usage analytics can lag live Redis spend because PostgreSQL usage
+  persistence is asynchronous.
 
 ### Verification
 

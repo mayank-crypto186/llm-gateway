@@ -588,9 +588,9 @@ class GeminiProvider(Provider):
                                     self.name,
                                 )
 
-                            # Usage metadata may arrive separately after the
-                            # finish event. Keep it internal to the gateway.
-                            if finished and event_usage is not None:
+                            # A snapshot alone must not commit a provider before
+                            # output. Once started, forward updates even before STOP.
+                            if started and event_usage is not None:
                                 yield ChatCompletionChunk(
                                     id=chunk_id,
                                     created=created,
@@ -628,16 +628,24 @@ class GeminiProvider(Provider):
 
                         text = "".join(text_parts)
 
-                        # Delay the role chunk until actual provider output.
+                        # A single event can produce role, text and finish chunks.
+                        # Any send can disconnect, so carry the cumulative snapshot
+                        # from the first yield. SSE accounting replaces, never sums.
                         if not started:
                             started = True
-                            yield make(DeltaMessage(role="assistant"))
+                            yield make(DeltaMessage(role="assistant"), usage=latest_usage)
+                        elif not text and not reason and event_usage is not None:
+                            yield ChatCompletionChunk(
+                                id=chunk_id, created=created, model=req.model,
+                                choices=[], usage=event_usage,
+                            )
 
                         if text:
                             yield make(
                                 DeltaMessage(
                                     content=text
-                                )
+                                ),
+                                usage=latest_usage,
                             )
 
                         if reason:

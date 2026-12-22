@@ -228,7 +228,9 @@ async def chat_completions(
     ctx = None
     budget = getattr(request.app.state, "budget_tracker", None)
 
-    if getattr(request.app.state, "usage_logger", None) is not None or (req.stream and budget is not None):
+    if getattr(request.app.state, "usage_logger", None) is not None or (
+        req.stream and budget is not None
+    ):
         ctx = UsageContext(
             key_id=str(api_key.id),
             requested_model=req.model,

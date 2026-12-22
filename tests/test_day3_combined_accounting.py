@@ -28,6 +28,7 @@ from app.config import settings
 from app.pricing import PriceTable, load_prices
 from app.provider_health import HealthTracker
 from app.providers.base import ProviderError
+from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.router import Target
 from app.schemas import ChatCompletionChunk, ChatCompletionResponse, Usage
@@ -243,6 +244,147 @@ async def test_settlement_failure_keeps_response_and_usage(combined, monkeypatch
     (row,) = combined.pool.rows
     assert row[15] > 0
     record.assert_awaited_once_with(combined.key.id, row[15])
+
+
+async def test_groq_nested_usage_after_fallback_settles_once(combined):
+    def fail(req):
+        raise ProviderError(502, "provider_error", "failed", True, provider="gemini")
+
+    combined.primary.stream.side_effect = fail
+    base = dict(id="chat", model=MODELS[1], created=1)
+    first = dict(base, choices=[{"delta": {"content": "hi"}, "finish_reason": "stop"}])
+    last = dict(base, choices=[], x_groq={"usage": {
+        "prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
+        "prompt_tokens_details": {"cached_tokens": 3},
+    }})
+    body = f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    async with httpx.AsyncClient(transport=transport) as client:
+        combined.secondary.stream.side_effect = GroqProvider(api_key="test", client=client).stream
+        response = await combined.client.post(PATH, json={**BODY, "stream": True})
+    assert response.status_code == 200 and response.text.endswith("data: [DONE]\n\n")
+    assert "usage" not in response.text and "x_groq" not in response.text
+    await combined.writer.stop()
+    (row,) = combined.pool.rows
+    assert row[5:7] == ("groq", MODELS[1]) and row[10] == 1
+    # 2 uncached at 0.17, 3 cached at 0.09 and 2 output at 0.36 per million.
+    assert row[11:16] == (5, 2, 7, "provider", Decimal("0.0000013300"))
+    assert await combined.tracker.spent(combined.key.id) == (row[15],) * 2
+
+
+@pytest.mark.parametrize("end", ["disconnect", "truncated", "malformed", "completed"])
+async def test_gemini_cumulative_snapshots_settle_once(combined, monkeypatch, end):
+    events = [
+        {"usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1}},
+        {"candidates": [{"content": {"parts": [{"text": "Hello"}]}}]},
+        {"usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 4}},
+        {"usageMetadata": {"promptTokenCount": 5}},
+        {"candidates": [{"content": {"parts": [{"text": " world"}]}}]},
+    ]
+    if end == "completed":
+        events.append({"candidates": [{"finishReason": "STOP"}]})
+    elif end == "malformed":
+        events.append({"usageMetadata": {"promptTokenCount": -1}})
+    elif end == "disconnect":
+        async def disconnect(self, scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            async for event in self.body_iterator:
+                if " world" in event:
+                    break
+            else:
+                pytest.fail("expected second content chunk")
+            await send({"type": "http.response.body", "body": b""})
+
+        monkeypatch.setattr("starlette.responses.StreamingResponse.__call__", disconnect)
+
+    def send(request):
+        assert request.url.path.endswith(":streamGenerateContent")
+        assert request.url.params["alt"] == "sse"
+        return httpx.Response(200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(send)) as client:
+        combined.primary.stream.side_effect = GeminiProvider(api_key="test", client=client).stream
+        response = await combined.client.post(PATH, json={**BODY, "stream": True})
+    assert response.status_code == 200
+    assert '"usage"' not in response.text and "usageMetadata" not in response.text
+    assert ("[DONE]" in response.text) == (end == "completed")
+    await combined.writer.stop()
+    (row,) = combined.pool.rows
+    assert row[7] == {"disconnect": "disconnected", "completed": "ok"}.get(end, "error")
+    assert row[11:15] == (5, 4, 9, "provider")
+    assert row[15] > 0
+    assert await combined.tracker.spent(combined.key.id) == (row[15],) * 2
+
+
+@pytest.mark.parametrize("end", ["role", "content", "stale", "complete", "incomplete", "malformed"])
+async def test_gemini_final_event_accounted_before_send(combined, monkeypatch, end):
+    # Pin the rate schedule independently of the host date.
+    monkeypatch.setattr("app.pricing._utc_today", lambda: datetime(2026, 12, 19).date())
+    events = []
+    if end == "stale":
+        events.append({
+            "candidates": [{"content": {"parts": [{"text": "early"}]}}],
+            "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 1},
+        })
+    events.append({
+        "candidates": [{"content": {"parts": [{"text": "final"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 4, "totalTokenCount": 9},
+    })
+    if end in ("incomplete", "malformed"):
+        events.append({"usageMetadata": {"promptTokenCount": 5 if end == "incomplete" else -1}})
+    wire = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=wire))
+    record = AsyncMock(wraps=combined.tracker.record)
+    enqueue = Mock(wraps=combined.writer.log)
+    monkeypatch.setattr(combined.tracker, "record", record)
+    monkeypatch.setattr(combined.writer, "log", enqueue)
+    scope = {
+        "type": "http", "method": "POST", "path": PATH, "query_string": b"",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "headers": [(b"content-type", b"application/json")], "http_version": "1.1",
+    }
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps({**BODY, "stream": True}).encode()}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+            return
+        body = message.get("body", b"").decode()
+        sent.append(body)
+        if body and "[DONE]" not in body:
+            payload = json.loads(body.removeprefix("data: "))
+            if payload.get("choices"):
+                delta = payload["choices"][0]["delta"]
+                if ((end == "role" and delta.get("role") == "assistant")
+                        or (end in ("content", "stale") and delta.get("content") == "final")):
+                    raise OSError("client disconnected")
+
+    interrupted = end in ("role", "content", "stale")
+    async with httpx.AsyncClient(transport=transport) as client:
+        combined.primary.stream.side_effect = GeminiProvider(api_key="test", client=client).stream
+        if interrupted:
+            with pytest.raises(ClientDisconnect):
+                await main.app(scope, receive, send)
+        else:
+            await main.app(scope, receive, send)
+
+    output = "".join(sent)
+    assert all(field not in output for field in ('"usage"', "usageMetadata", "x_groq", "promptTokenCount"))
+    assert ("[DONE]" in output) == (end in ("complete", "incomplete"))
+    assert ("invalid_stream_data" in output) == (end == "malformed")
+    assert ("final" in output) == (end != "role")
+    await combined.writer.stop()
+    enqueue.assert_called_once()
+    (row,) = combined.pool.rows
+    assert row[7] == ("disconnected" if interrupted else "error" if end == "malformed" else "ok")
+    # Five inputs at $0.75 and four outputs at $3.75 per million.
+    cost = Decimal("0.0000187500")
+    assert row[11:16] == (5, 4, 9, "provider", cost)
+    record.assert_awaited_once_with(combined.key.id, cost)
+    assert await combined.tracker.spent(combined.key.id) == (cost, cost)
 
 
 @pytest.mark.parametrize("outcome", ["error", "disconnected", "unstarted"])
