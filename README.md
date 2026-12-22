@@ -1,6 +1,10 @@
 # LLM Gateway
 
-A multi-provider LLM gateway built with FastAPI. It provides an OpenAI-compatible API for accessing Groq and Gemini models.
+A multi-provider LLM gateway built with FastAPI. It provides an OpenAI-compatible API for accessing Groq and Gemini models, with reliable routing, request quotas and usage-based cost tracking.
+
+See the [v0.3 release notes](docs/releases/v0.3.md) and the
+[implementation contracts](docs/contracts.md). This is a development release,
+not a production-hardened billing service.
 
 ## Features
 
@@ -11,12 +15,21 @@ A multi-provider LLM gateway built with FastAPI. It provides an OpenAI-compatibl
 - [x] Groq and Gemini provider integrations
 - [x] PostgreSQL-backed API key management
 - [x] Docker Compose setup
+- [x] Retries, ordered model fallback, provider health and circuit breakers
+- [x] Redis-backed per-key rate limiting and daily/monthly soft budgets
+- [x] Provider-reported token accounting, estimated fallback and model pricing
+- [x] Asynchronous PostgreSQL usage records for chat requests, including streaming
+- [x] Admin API for key creation, listing, inspection and revocation
+- [x] Fake-provider testing and concurrency/load-test tools
 - [x] Automated test suite
 
 ## Prerequisites
 
 - Docker Desktop with Docker Compose and BuildKit enabled
-- A Groq API key and/or Gemini API key for real provider requests
+- Python 3.12 for local development and the examples that call Python
+- Git Bash (Windows) or a compatible Bash shell for shell-script examples
+- A Groq API key and/or Gemini API key only for real provider requests; no
+  real provider keys are required for the fake-provider workflow
 
 ## Setup
 
@@ -29,9 +42,18 @@ cd llm-gateway
 
 Create a local environment file if one does not already exist:
 
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```bash
+[ -f .env ] || cp .env.example .env
+git check-ignore .env
 ```
+
+PowerShell equivalent: `if (-not (Test-Path .env)) { Copy-Item .env.example .env }`.
+
+Set a private PostgreSQL password in `.env` and keep `DATABASE_URL` consistent
+with the local user, password and database. Compose supplies the container-local
+database and Redis URLs automatically. The sample password is for development
+only. Existing PostgreSQL volumes require the applicable migrations before
+starting the new application; see [Upgrade notes](docs/releases/v0.3.md#upgrade-notes).
 
 For local testing without real credentials, skip to [Fake providers](#fake-providers).
 For live requests, add your provider API key(s) to `.env`:
@@ -50,7 +72,13 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The API is available at `http://localhost:8000`.
+The API is available at `http://localhost:8000`. Check
+`GET /health` and `GET /ready` before sending requests.
+
+The default Compose stack publishes app, PostgreSQL and Redis ports on host
+interfaces. Run it only on an isolated, trusted development machine. Production
+requires appropriate network restrictions, authentication, TLS and restricted
+admin access; the default development stack is not intended for public exposure.
 
 ### Fake providers
 
@@ -66,11 +94,17 @@ curl http://127.0.0.1:9000/health
 curl http://127.0.0.1:8000/ready
 ```
 
-The override routes Groq and Gemini to the local fake provider using dummy keys.
-Use both `-f` arguments whenever starting fake mode. Starting with the base file
-alone selects the live provider configuration. Create a gateway key below and send
-chat requests to port 8000. Inspect fake call counts at `GET http://127.0.0.1:9000/_control`.
-The [fake-provider guide](tools/fake_provider/README.md) describes failure injection.
+The override sets `LOADTEST_FAKE_ONLY=true` and routes both adapters to
+the local fake provider using dummy keys. It disables upstream environment proxies
+and redirects. Use both `-f` arguments whenever starting fake mode. Starting with
+the base file alone selects the live provider configuration. Stop another
+checkout's stack first because container names are fixed.
+
+For fake-only chat and load tests, configure the Admin API below, verify
+`/admin/loadtest/preflight` and include `X-Gateway-Loadtest: fake-only-v1` on
+chat requests. Do not proceed if the preflight is unsuccessful. Inspect fake
+call counts at `GET http://127.0.0.1:9000/_control`. The
+[fake-provider guide](tools/fake_provider/README.md) describes failure injection.
 
 ## API Key Management
 
@@ -95,6 +129,77 @@ docker compose exec app python -m scripts.manage_keys revoke --id YOUR_KEY_ID
 ```
 
 Use the generated key as a Bearer token when calling protected endpoints.
+
+### Admin API (Week 3)
+
+Set a private random `ADMIN_TOKEN` of at least 32 characters in your ignored
+`.env` file before starting the gateway. For example, generate a value in your
+private terminal with `python -c "import secrets; print(secrets.token_urlsafe(32))"`
+and put it on the `ADMIN_TOKEN=` line (not the command itself). Restart/recreate
+the application after changing the token. The Admin API is disabled when the
+token is missing or too short. Do not expose these routes publicly.
+
+In a private Bash terminal, enter the same token without echoing it:
+
+```bash
+read -rsp "Admin token: " ADMIN_TOKEN
+echo
+export ADMIN_TOKEN
+```
+
+Create a key with request and spending limits, saving the once-returned
+credential in a shell variable rather than printing it:
+
+```bash
+CREATED=$(curl -fsS -X POST http://127.0.0.1:8000/admin/keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"demo","rate_limit":60,"daily_budget":"1","monthly_budget":"10"}')
+```
+
+Stop if creation fails. On success:
+
+```bash
+export DEMO_KEY=$(printf '%s' "$CREATED" | python -c 'import sys,json; print(json.load(sys.stdin)["key"])')
+export DEMO_ID=$(printf '%s' "$CREATED" | python -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+unset CREATED
+
+# List keys (no raw credentials returned).
+curl -fsS "http://127.0.0.1:8000/admin/keys?limit=10" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# Inspect a key and its day/month/total usage (eventually consistent).
+curl -fsS "http://127.0.0.1:8000/admin/keys/$DEMO_ID" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+With the fake stack running, verify the configured model before chat testing:
+
+```bash
+curl -fsS "http://127.0.0.1:8000/admin/loadtest/preflight?model=gemini-3.6-flash" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Require `fake_only: true` and `protocol: fake-only-v1` before proceeding.
+
+```bash
+curl -fsS -i -X POST http://127.0.0.1:8000/v1/chat/completions \
+  -H "Authorization: Bearer $DEMO_KEY" \
+  -H "X-Gateway-Loadtest: fake-only-v1" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gemini-3.6-flash","messages":[{"role":"user","content":"hi"}]}'
+```
+
+When finished, revoke the demo key, verify the response has `revoked: true`
+and confirm the revoked credential returns 401:
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8000/admin/keys/$DEMO_ID/revoke" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -sS -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8000/v1/models \
+  -H "Authorization: Bearer $DEMO_KEY"
+unset DEMO_KEY DEMO_ID ADMIN_TOKEN
+```
 
 ## API Usage
 
@@ -166,11 +271,80 @@ Add `"stream": true` to the chat completion request body and use `curl -N` to vi
   `GET /v1/providers/status` requires a gateway key and reports observed
   provider health and breaker state.
 
+## Traffic control and accounting
+
+- Authenticated `/v1/models` and chat requests share each key's Redis token
+  bucket. Capacity starts at the configured requests per minute and refills
+  continuously. A quota rejection returns HTTP 429 and `Retry-After`.
+  `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` report
+  the known bucket state.
+- Chat requests also check daily and monthly USD budgets before an upstream
+  attempt. NULL disables a budget, zero denies immediately, and a reached
+  limit returns HTTP 402 (`budget_exceeded`). Limits are soft: requests are
+  not reserved in advance and concurrent or individual requests can overshoot.
+- The final serving model determines price. Complete coherent provider usage
+  takes priority over estimated token counts. Successful non-streaming responses
+  expose `X-Gateway-Usage-Source` and, when known, `X-Gateway-Cost-USD`.
+  Cached input discounts require a provider-reported cache hit. Unknown costs
+  remain unknown rather than being charged as zero.
+- Completed and partial streams account for observed usage without exposing
+  internal metadata in SSE. Final stream costs are not sent in response headers
+  because headers have already been transmitted.
+- PostgreSQL usage logging and Redis settlement are independent best-effort
+  operations. Usage records omit raw keys, prompts and response content.
+  The Admin API reports asynchronous analytics, not the authoritative live
+  Redis balance. Costs are estimates from the pricing table, not provider invoices.
+- Redis connection failures fail open for request quotas; budget checks also
+  fail open by default. Set `BUDGET_FAIL_OPEN=false` to reject required budget
+  checks when Redis is unavailable. This does not turn budgets into a hard cap.
+
+See [contracts](docs/contracts.md) and [release notes](docs/releases/v0.3.md)
+for edge cases and limitations.
+
+## Configuration
+
+See [`.env.example`](.env.example) for the full example. Defaults below are
+application defaults unless noted; provider keys, admin token and database
+passwords are private. Per-key rate and budget limits are set through key
+management, not global environment variables.
+
+| Variable | Default / purpose |
+|---|---|
+| `POSTGRES_USER`, `POSTGRES_DB` | `gateway` in the Compose example |
+| `POSTGRES_PASSWORD` | Private development password; change the placeholder |
+| `DATABASE_URL` | Empty application default; Compose sets the database connection |
+| `REDIS_URL` | `redis://localhost:6379/0`; Compose sets its service address |
+| `GROQ_API_KEY`, `GEMINI_API_KEY` | Empty; fake overlay supplies dummy keys |
+| `GROQ_BASE_URL`, `GEMINI_BASE_URL` | Provider API endpoints; advanced overrides in the example |
+| `PROVIDER_CONNECT_TIMEOUT` | 5 seconds |
+| `PROVIDER_READ_TIMEOUT`, `PROVIDER_STREAM_READ_TIMEOUT` | 60 seconds (stream timeout is per read gap) |
+| `PROVIDER_WRITE_TIMEOUT`, `PROVIDER_POOL_TIMEOUT` | 10 and 5 seconds |
+| `RETRY_MAX_RETRIES` | 2 retries per target |
+| `RETRY_BASE_DELAY`, `RETRY_MAX_DELAY` | 0.5 and 8 seconds |
+| `BREAKER_ENABLED`, `BREAKER_FAILURE_THRESHOLD` | true, 5 failures |
+| `BREAKER_COOLDOWN_SECONDS`, `BREAKER_PROBE_LEASE_SECONDS` | 30 and 90 seconds |
+| `MODEL_ROUTES_PATH`, `PRICES_PATH` | Empty: use shipped YAML files |
+| `BUDGET_FAIL_OPEN` | true; false rejects unavailable required budget checks |
+| `TOKEN_ENCODING` | `cl100k_base`; empty uses the character heuristic |
+| `USAGE_LOG_ENABLED` | true |
+| `USAGE_LOG_QUEUE_SIZE`, `USAGE_LOG_BATCH_SIZE` | 10000, 100 |
+| `USAGE_LOG_FLUSH_INTERVAL` | 1.0 second |
+| `USAGE_LOG_STREAM_BUFFER_BYTES` | 1048576 bytes; overflow uses the full observed byte count |
+| `ADMIN_TOKEN` | Empty; a private token of 32+ characters enables admin |
+| `LOADTEST_FAKE_ONLY` | false; enabled by the isolated fake-provider overlay only |
+| `TEST_DATABASE_URL` | Optional isolated PostgreSQL DSN for the real-table integration test |
+
 ## Running Tests
 
-Day 7 verification on main (`fbc7130`) recorded **357 passing tests**.
+Week 3 Day 7 verification on main (`3a051f6`) recorded **1,260 passing tests,
+zero failures and zero skips**, with an isolated PostgreSQL test enabled.
+The previous Week 2 Day 7 baseline recorded 357 passes on `fbc7130`.
+See [v0.3 verification](docs/releases/v0.3.md#verification) for the complete
+release-preparation results.
 From the repository root, build the dedicated test image and run it in isolation.
-No running Compose services, provider credentials or environment file are required.
+No running Compose services, provider credentials or environment file are required
+for the offline suite. The optional real PostgreSQL test is skipped unless a
+working `TEST_DATABASE_URL` is configured; a skip is not a pass.
 
 ```bash
 docker build --target test -t llm-gateway-tests:day7 .
@@ -182,9 +356,26 @@ run these commands in a fresh virtual environment:
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest -q
-python -m pyflakes app tests
+python -m pytest -q -rs --tb=line
+python -m compileall -q app tests loadtests
+python -m pyflakes app tests loadtests
 ```
+
+For the optional real PostgreSQL test, use an isolated development database and
+configure `TEST_DATABASE_URL` privately with its correct credentials. Run
+`python -m pytest tests/test_admin_db.py -q --tb=line` first. Do not publish
+database URLs or tracebacks containing credentials.
+
+Run the basic smoke script against your local running stack:
+
+```bash
+bash scripts/smoke_test.sh http://127.0.0.1:8000
+```
+
+The smoke script checks unauthenticated and invalid-key requests. To include the
+authenticated model-listing check, set `GATEWAY_KEY` to a temporary local key;
+revoke the key afterward. For the full feature and concurrency verification,
+use the fake stack, the admin examples above and the load-test guide.
 
 ## Stopping the Services
 
@@ -239,5 +430,30 @@ The gateway includes Locust-based concurrency tests for per-key
 rate-limiter correctness, including burst, steady, isolation,
 and multi-instance scenarios.
 
-See [Load Testing Guide](loadtests/README.md) for setup,
-execution instructions and result interpretation.
+Use only the isolated fake-provider stack and verify all targets before the
+run. From a separate Locust environment on Windows Git Bash:
+
+```bash
+python -m venv .venv-loadtest
+source .venv-loadtest/Scripts/activate
+python -m pip install -r loadtests/requirements.txt
+read -rsp "Admin token: " ADMIN_TOKEN
+echo
+export ADMIN_TOKEN
+bash loadtests/run_limiter_checks.sh http://127.0.0.1:8000
+unset ADMIN_TOKEN
+```
+
+See [Load Testing Guide](loadtests/README.md) for setup, the two-instance
+procedure, safety guard, cleanup requirements and result interpretation.
+The correctness oracle is not a proof of race freedom or a production
+performance benchmark.
+
+## Project documentation
+
+- [Contracts](docs/contracts.md)
+- [Design decisions](docs/decisions.md)
+- [Weekly tracker](docs/WEEKLY_TRACKER.md)
+- [Week 3 review: Person A reviewing Person B](docs/reviews/week3-review-A-of-B.md)
+- [Week 3 review: Person B reviewing Person A](docs/reviews/week3-review-B-of-A.md)
+- [v0.3 release notes](docs/releases/v0.3.md)

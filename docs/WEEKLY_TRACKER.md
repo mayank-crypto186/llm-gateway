@@ -87,7 +87,7 @@
 
 ## Week 3 — Day 2: Person A
 
-**Status:** Implementation and testing completed; PR pending
+**Status:** Implementation and testing completed; merged in Week 3.
 
 - [x] Week 3 Day 2 — Person A: Cost calculation
   - Model pricing YAML configuration
@@ -112,7 +112,7 @@
 
 ### Peer Review Corrections
 
-**Status:** Implementation and regression testing completed; final peer review pending.
+**Status:** Implementation and regression testing completed; reviewed and integrated.
 
 - [x] Cached-token metadata preservation
 - [x] Groq and Gemini cached-input pricing
@@ -173,12 +173,12 @@
 - [x] Add two regression tests
 - [x] Gemini adapter suite — 42 passed
 - [x] Full regression suite — 615 passed, 0 failures
-- [ ] Final peer review and merge
+- [x] Final peer review and merge (included in Week 3 main).
 
 
 ## Week 3 — Day 3: Person A
 
-**Status:** Implementation and verification completed; peer review pending.
+**Status:** Implementation, verification and combined integration completed.
 
 ### Implementation
 
@@ -218,7 +218,7 @@
 - [x] Docker combined accounting verification
 - [x] Streaming and non-streaming usage persistence verified
 - [x] Redis non-streaming settlement verified
-- [ ] Final peer review and merge for the Day 6 integration
+- [x] Final peer review and merge for the Day 6 integration (PR #42).
 
 ### Person A — Admin API
 
@@ -274,6 +274,39 @@
 ### Week 3 Day 6 — Combined review
 
 - [x] PR #41 merged the review notes and guide into main.
-- [ ] PR #42 is awaiting re-review and merge.
+- [x] PR #42 re-reviewed and merged into main (`3a051f6`).
+- [x] Malformed optional Groq usage is ignored without invalidating a valid stream.
+- [x] Final re-review at `a8f7545`: 1,260 local passes, 0 failures, 0 skipped;
+  345 focused integration passes, 29 Groq-specific passes and 240 focused Docker passes.
 - At `bf8747d`, the reviewer reported 1,243 local passes including the PostgreSQL admin test, plus 223 focused Docker passes. GitHub Actions had no configured workflows and no runs for that commit.
 - Concurrent requests can exceed soft budgets. PostgreSQL usage logging and Redis settlement are independent, best-effort operations. See [accounting limitations](contracts.md).
+
+
+### Week 3 Day 7 — Joint release preparation (Person A and Person B)
+
+Verification recorded on 2026-12-22 against merged main (`3a051f6`).
+The release tag is not created yet; final merged-commit verification is required.
+
+- [x] Week 3 implementation and reciprocal reviews integrated (PRs #30–42).
+- [x] Person A: provider token accounting, pricing, usage logging, Admin API and load-test scenarios.
+- [x] Person B: Redis rate limiting, daily/monthly budget enforcement, and deterministic limiter concurrency verification.
+- [x] Prior release tags v0.1 and v0.2 verified locally and remotely.
+- [x] Main regression suite: 1,260 passed, 0 failed, 0 skipped in 175.94 s; three dependency warnings.
+- [x] Real PostgreSQL integration enabled; compileall, Pyflakes, test collection and whitespace checks passed; no nested test functions found.
+- [x] Fresh clone at the same commit, new Compose volumes, fake-provider startup, health/readiness, admin authentication and fake-only preflight passed.
+- [x] Four basic smoke checks passed; separate feature checks verified chat (including streaming), cost and usage accounting, 429/Retry-After, daily/monthly HTTP 402 and key revocation.
+- [x] All three single-instance and all three two-instance Locust scenarios passed; exit code 0 for each runner.
+- [x] Single-instance: 28,230 observed requests; 496 admitted and 27,734 rate-limited.
+- [x] Two instances: 34,014 observed requests; 496 admitted and 33,518 rate-limited.
+- [x] Total Day 7 load test results: 62,244 observed requests; 992 admitted and 61,252 rate-limited.
+- [x] Server-side usage counts matched observed admissions for every Day 7 scenario; both gateways served traffic.
+- [x] All 36 new Locust keys and four separate feature-test keys revoked.
+- [x] `.env` ignored and untracked; initial heuristic secret scan returned no matches.
+- [x] Release preparation changes: API metadata 0.3.0, README, configuration example and [v0.3 release notes](releases/v0.3.md).
+- [ ] Confirm outstanding PRs and agree with Person B on documented limitations and deferred issues.
+- [ ] Test release preparation branch; open PR and obtain Person B approval.
+- [ ] Merge release PR and re-run the complete regression suite on the exact final main commit.
+- [ ] Create and push one annotated v0.3 tag, verify a fresh tagged clone and publish the GitHub release.
+
+The Day 7 load tests measure correctness, not production throughput or strict
+budget guarantees. See the release notes for limitations and follow-ups.
