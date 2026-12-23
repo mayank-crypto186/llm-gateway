@@ -1,0 +1,393 @@
+import logging
+import time
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from starlette.responses import Response
+
+from app import cache as cache_module
+from app.cache import (
+    KEY_PREFIX,
+    CachedEntry,
+    ExactCache,
+    cache_key,
+    decode_entry,
+    encode_entry,
+    ineligible_reason,
+    serve_cache_hit,
+    storable,
+)
+from app.schemas import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    Choice,
+    ResponseMessage,
+    Usage,
+)
+from app.usage_log import UsageContext
+from tests.helpers.fake_redis import FakeRedis
+
+
+def req(content="hi", **kwargs) -> ChatCompletionRequest:
+    kwargs.setdefault("model", "m")
+    return ChatCompletionRequest(
+        messages=[ChatMessage(role="user", content=content)], **kwargs
+    )
+
+
+def key_of(request, scope="key:a") -> str:
+    return cache_key(request, scope)
+
+
+def resp(content="Hello!", finish="stop", usage=None) -> ChatCompletionResponse:
+    return ChatCompletionResponse(
+        id="chatcmpl-original",
+        created=1,
+        model="gem-x",
+        choices=[Choice(message=ResponseMessage(content=content), finish_reason=finish)],
+        usage=usage or Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+    )
+
+
+class Clock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+def make_cache(redis=None, clock=None, **kwargs):
+    kwargs.setdefault("ttl", 60)
+    kwargs.setdefault("max_entry_bytes", 100_000)
+    kwargs.setdefault("timeout", 0.2)
+    kwargs.setdefault("scope", "key")
+    kwargs.setdefault("max_temperature", 0.0)
+    kwargs.setdefault("cooldown", 10.0)
+    return ExactCache(redis or FakeRedis(), clock=clock or Clock(), **kwargs)
+
+
+# ---------- the key ----------
+def test_the_key_is_a_sha256_hex_digest():
+    key = key_of(req(temperature=0.0))
+    assert len(key) == 64 and set(key) <= set("0123456789abcdef")
+
+
+def test_the_same_request_gives_the_same_key():
+    assert key_of(req("héllo 日本", temperature=0.0)) == key_of(req("héllo 日本", temperature=0.0))
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        req("hi!", temperature=0.0),
+        req(" hi", temperature=0.0),  # exact: whitespace counts
+        req("Hi", temperature=0.0),  # exact: case counts
+        req("hi", model="other", temperature=0.0),
+        req("hi", temperature=0.1),
+        req("hi", temperature=0.0, top_p=0.5),
+        req("hi", temperature=0.0, max_tokens=10),
+        req("hi", temperature=0.0, stop="x"),
+        req([{"type": "text", "text": "hi"}], temperature=0.0),  # a different content shape
+    ],
+)
+def test_anything_that_can_change_the_answer_changes_the_key(other):
+    assert key_of(req("hi", temperature=0.0)) != key_of(other)
+
+
+def test_things_that_cannot_change_the_answer_do_not_change_the_key():
+    base = key_of(req("hi", temperature=0.0))
+    assert key_of(req("hi", temperature=0, user="alice")) == base
+    assert key_of(req("hi", temperature=0.0, stream=True)) == base
+    assert key_of(req("hi", temperature=0.0, stop=[])) == base
+    assert key_of(req("a", temperature=0.0, stop="x")) == key_of(req("a", temperature=0.0, stop=["x"]))
+    assert key_of(req("a", temperature=0.0, stop=["x", "y"])) == key_of(
+        req("a", temperature=0.0, stop=["y", "x"])
+    )
+
+
+def test_message_order_roles_and_names_matter():
+    def request(messages):
+        return ChatCompletionRequest(model="m", messages=messages, temperature=0.0)
+
+    a = ChatMessage(role="system", content="be brief")
+    b = ChatMessage(role="user", content="hi")
+    assert key_of(request([a, b])) != key_of(request([b, a]))
+    assert key_of(request([b])) != key_of(
+        request([ChatMessage(role="assistant", content="hi")])
+    )
+    assert key_of(request([b])) != key_of(
+        request([ChatMessage(role="user", content="hi", name="bob")])
+    )
+
+
+def test_the_scope_separates_keys_unless_it_is_global():
+    request = req("hi", temperature=0.0)
+    assert key_of(request, "key:a") != key_of(request, "key:b")
+    assert key_of(request, "global") == key_of(request, "global")
+
+
+def test_bumping_the_key_version_invalidates_everything(monkeypatch):
+    request = req("hi", temperature=0.0)
+    before = key_of(request)
+    monkeypatch.setattr(cache_module, "KEY_VERSION", cache_module.KEY_VERSION + 1)
+    assert key_of(request) != before
+
+
+# ---------- what may be cached ----------
+@pytest.mark.parametrize(
+    "request_, reason",
+    [
+        (req("hi", temperature=0.0, stream=True), "streaming"),
+        (req("hi"), "no_temperature"),
+        (req("hi", temperature=0.7), "temperature"),
+        (req("hi", temperature=0.0, n=2), "n"),
+        (req("hi", temperature=0.0), None),
+    ],
+)
+def test_eligibility(request_, reason):
+    assert ineligible_reason(request_, 0.0) == reason
+
+
+def test_a_higher_temperature_limit_admits_more():
+    assert ineligible_reason(req("hi", temperature=0.3), 0.5) is None
+    assert ineligible_reason(req("hi", temperature=0.6), 0.5) == "temperature"
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        (resp(), True),
+        (resp(finish="length"), False),
+        (resp(finish="content_filter"), False),
+        (resp(content=""), False),
+        (resp(content="   \n"), False),
+        (resp(content=None), False),
+    ],
+)
+def test_only_complete_answers_are_storable(response, expected):
+    assert storable(response) is expected
+
+
+def test_a_response_without_choices_is_not_storable():
+    empty = resp()
+    empty.choices = []
+    assert storable(empty) is False
+
+
+# ---------- the stored entry ----------
+def test_an_entry_round_trips():
+    raw = encode_entry(resp("Ünïcode ✓"), "gemini", "gem-x", "provider", stored_at=900.0)
+    entry = decode_entry(raw, "k" * 64, now=907.5)
+    assert entry.response.choices[0].message.content == "Ünïcode ✓"
+    assert entry.response.usage.total_tokens == 7
+    assert (entry.provider, entry.model, entry.usage_source) == ("gemini", "gem-x", "provider")
+    assert entry.age_seconds == 7
+    assert decode_entry(raw.decode("utf-8"), "k", 907.5) is not None  # str as well as bytes
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"not json",
+        b"[]",
+        b'{"v": 99}',
+        b'{"v": 1}',
+        b'{"v": 1, "stored_at": 1, "provider": "p", "model": "m", "usage_source": "provider", "response": {"id": 1}}',
+        b"",
+    ],
+)
+def test_unreadable_entries_read_as_a_miss(raw):
+    assert decode_entry(raw, "k", 1000.0) is None
+
+
+# ---------- the cache ----------
+@pytest.mark.asyncio
+async def test_miss_store_then_hit():
+    redis, clock = FakeRedis(), Clock()
+    cache = make_cache(redis, clock)
+    request = req("hi", temperature=0.0)
+
+    first = await cache.lookup(request, "k1")
+    assert (first.status, first.entry) == ("MISS", None) and first.key
+    assert await cache.store(first.key, resp(), "gemini", "gem-x", "provider") is True
+    assert redis.ttls[KEY_PREFIX + first.key] == 60
+
+    clock.advance(7)
+    second = await cache.lookup(request, "k1")
+    assert second.status == "HIT" and second.key == first.key
+    assert second.entry.age_seconds == 7
+    assert second.entry.response.choices[0].message.content == "Hello!"
+    assert (second.entry.provider, second.entry.model) == ("gemini", "gem-x")
+    assert cache.stats()["hits"] == 1 and cache.stats()["misses"] == 1
+
+
+@pytest.mark.asyncio
+async def test_entries_are_private_to_a_key_unless_the_scope_is_global():
+    request = req("hi", temperature=0.0)
+    private, shared = make_cache(scope="key"), make_cache(scope="global")
+    for cache in (private, shared):
+        first = await cache.lookup(request, "k1")
+        await cache.store(first.key, resp(), "gemini", "gem-x", "provider")
+    assert (await private.lookup(request, "k2")).status == "MISS"
+    assert (await private.lookup(request, "k1")).status == "HIT"
+    assert (await shared.lookup(request, "k2")).status == "HIT"
+
+
+@pytest.mark.asyncio
+async def test_ineligible_requests_never_touch_redis():
+    redis = FakeRedis()
+    cache = make_cache(redis)
+    for request in (req("hi"), req("hi", temperature=0.9), req("hi", temperature=0.0, stream=True)):
+        lookup = await cache.lookup(request, "k1")
+        assert (lookup.status, lookup.key) == ("BYPASS", None)
+    assert redis.calls == []
+    assert cache.stats()["bypasses"] == 3
+
+
+@pytest.mark.asyncio
+async def test_incomplete_and_oversized_answers_are_not_stored():
+    redis = FakeRedis()
+    cache = make_cache(redis, max_entry_bytes=200)
+    lookup = await cache.lookup(req("hi", temperature=0.0), "k1")
+    assert await cache.store(lookup.key, resp(finish="length"), "p", "m", "provider") is False
+    assert await cache.store(lookup.key, resp("x" * 500), "p", "m", "provider") is False
+    assert [call for call in redis.calls if call[0] == "set"] == []
+    assert cache.stats()["skipped"] == 2
+
+
+@pytest.mark.asyncio
+async def test_neither_the_key_nor_the_value_contains_the_prompt():
+    redis = FakeRedis()
+    cache = make_cache(redis)
+    lookup = await cache.lookup(req("my secret prompt", temperature=0.0), "k1")
+    await cache.store(lookup.key, resp("an answer"), "p", "m", "provider")
+    for name, value in redis.data.items():
+        assert "secret" not in name and b"secret" not in value
+
+
+@pytest.mark.asyncio
+async def test_a_redis_error_bypasses_the_cache_and_backs_off():
+    redis, clock = FakeRedis(), Clock()
+    cache = make_cache(redis, clock, cooldown=10.0)
+    request = req("hi", temperature=0.0)
+    redis.error = ConnectionError("down")
+
+    assert (await cache.lookup(request, "k1")).status == "BYPASS"
+    calls = len(redis.calls)
+    assert (await cache.lookup(request, "k1")).status == "BYPASS"
+    assert len(redis.calls) == calls  # during the cooldown Redis is not even tried
+
+    redis.error = None
+    clock.advance(11)
+    assert (await cache.lookup(request, "k1")).status == "MISS"  # tried again, and it works
+    assert cache.stats()["errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_slow_redis_is_not_waited_for():
+    redis = FakeRedis()
+    redis.delay = 0.5
+    cache = make_cache(redis, timeout=0.05)
+    started = time.monotonic()
+    lookup = await cache.lookup(req("hi", temperature=0.0), "k1")
+    assert lookup.status == "BYPASS"
+    assert time.monotonic() - started < 0.4
+
+
+@pytest.mark.asyncio
+async def test_a_failing_store_is_silent():
+    redis, clock = FakeRedis(), Clock()
+    cache = make_cache(redis, clock)
+    lookup = await cache.lookup(req("hi", temperature=0.0), "k1")
+    redis.error = RuntimeError("boom")
+    assert await cache.store(lookup.key, resp(), "p", "m", "provider") is False
+    assert (await cache.lookup(req("hi", temperature=0.0), "k1")).status == "BYPASS"
+
+
+@pytest.mark.asyncio
+async def test_repeated_failures_log_one_warning(caplog):
+    caplog.set_level(logging.WARNING, logger="gateway.cache")
+    redis, clock = FakeRedis(), Clock()
+    redis.error = ConnectionError("down")
+    cache = make_cache(redis, clock, cooldown=10.0)
+    request = req("hi", temperature=0.0)
+
+    await cache.lookup(request, "k1")
+    clock.advance(11)
+    await cache.lookup(request, "k1")  # a second failure, still within 30 s
+    assert len([m for m in caplog.messages if "cache_unavailable" in m]) == 1
+    clock.advance(31)
+    await cache.lookup(request, "k1")
+    assert len([m for m in caplog.messages if "cache_unavailable" in m]) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_entry_is_a_miss_that_gets_replaced(caplog):
+    caplog.set_level(logging.WARNING, logger="gateway.cache")
+    redis = FakeRedis()
+    cache = make_cache(redis)
+    request = req("hi", temperature=0.0)
+    first = await cache.lookup(request, "k1")
+    redis.data[KEY_PREFIX + first.key] = b"garbage"
+
+    second = await cache.lookup(request, "k1")
+    assert (second.status, second.key) == ("MISS", first.key)
+    assert any("cache_entry_unreadable" in m for m in caplog.messages)
+    await cache.store(second.key, resp(), "p", "m", "provider")
+    assert (await cache.lookup(request, "k1")).status == "HIT"
+
+
+# ---------- serving a hit ----------
+class RecordingLogger:
+    def __init__(self):
+        self.records = []
+
+    def log(self, record):
+        self.records.append(record)
+        return True
+
+
+def test_a_hit_is_a_fresh_response_with_cost_headers_and_a_zero_cost_usage_record():
+    recorder = RecordingLogger()
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(usage_logger=recorder))
+    )
+    ctx = UsageContext(key_id="k", requested_model="chain", started=time.monotonic(), request_id="r1")
+    original = resp("Hello!")
+    entry = CachedEntry(
+        key="a" * 64,
+        response=original,
+        provider="gemini",
+        model="gem-x",
+        usage_source="provider",
+        age_seconds=12,
+    )
+    response = Response()
+
+    hit = serve_cache_hit(request, response, ctx, entry)
+
+    assert hit.id.startswith("chatcmpl-") and hit.id != "chatcmpl-original"
+    assert hit.created != original.created
+    assert hit.choices == original.choices and hit.usage == original.usage
+    assert original.id == "chatcmpl-original"  # the stored object is untouched
+    headers = response.headers
+    assert headers["x-gateway-provider"] == "gemini"
+    assert headers["x-gateway-model"] == "gem-x"
+    assert headers["x-gateway-fallbacks"] == "0"
+    assert headers["x-gateway-usage-source"] == "provider"
+    assert headers["x-gateway-cost-usd"] == "0.0000000000"
+    assert headers["age"] == "12"
+
+    (record,) = recorder.records
+    assert record.cache_hit is True
+    assert record.cost_usd == Decimal(0)
+    assert (record.status, record.provider, record.model) == ("ok", "gemini", "gem-x")
+    assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (5, 2, 7)
+    assert (record.usage_source, record.requested_model, record.fallbacks) == ("provider", "chain", 0)
+    assert ctx.logged is True

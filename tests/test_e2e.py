@@ -19,6 +19,8 @@ from app.router import build_router, load_router
 from app.pricing import build_prices, load_prices
 from app import pricing
 from datetime import date
+from app.cache import ExactCache
+from tests.helpers.fake_redis import FakeRedis
 
 GROQ_BASE = "https://api.groq.com/openai/v1"
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -90,6 +92,7 @@ async def make_client(authenticated: bool):
     app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
     app.state.prices = build_prices(E2E_PRICES, {"groq", "gemini"})
     app.state.usage_logger = RecordingUsageLogger()
+    app.state.cache = None
     app.state.breaker_store = InMemoryBreakerStore()
 
     if authenticated:
@@ -104,6 +107,7 @@ async def make_client(authenticated: bool):
 
     finally:
         app.state.usage_logger = None
+        app.state.cache = None
         app.dependency_overrides.clear()
         for provider in app.state.providers.values():
             await provider.aclose()
@@ -1670,3 +1674,216 @@ async def test_a_failing_usage_logger_never_breaks_a_request(client):
         "/v1/chat/completions", json={"model": "gemini-e2e", "messages": messages()}
     )
     assert resp.status_code == 200
+
+# ---------- exact-match cache ----------
+def use_cache(**overrides) -> FakeRedis:
+    redis = FakeRedis()
+    options = dict(ttl=60, max_entry_bytes=100_000, timeout=1.0, scope="key", max_temperature=0.0)
+    options.update(overrides)
+    app.state.cache = ExactCache(redis, **options)
+    return redis
+
+
+def cacheable(text="hi", model="gemini-e2e"):
+    return {"model": model, "messages": messages(text), "temperature": 0}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_repeated_request_is_served_from_the_cache(client):
+    redis = use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    first = await client.post("/v1/chat/completions", json=cacheable())
+    second = await client.post("/v1/chat/completions", json=cacheable())
+
+    assert first.status_code == second.status_code == 200
+    assert first.headers["x-gateway-cache"] == "MISS"
+    assert second.headers["x-gateway-cache"] == "HIT"
+    assert route.call_count == 1  # the second answer never reached the provider
+    assert second.json()["choices"] == first.json()["choices"]
+    assert second.json()["usage"] == first.json()["usage"]
+    assert second.json()["id"] != first.json()["id"]
+    assert first.headers["x-gateway-cost-usd"] == "0.0000130000"
+    assert second.headers["x-gateway-cost-usd"] == "0.0000000000"
+    assert second.headers["x-gateway-provider"] == "gemini"
+    assert second.headers["x-gateway-usage-source"] == "provider"
+    assert "age" in second.headers
+    assert len(redis.data) == 1
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_hits_are_logged_as_free_cache_hits(client):
+    use_cache()
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    await client.post("/v1/chat/completions", json=cacheable())
+    await client.post("/v1/chat/completions", json=cacheable())
+
+    miss, hit = logged()
+    assert (miss.cache_hit, miss.cost_usd) == (False, Decimal("0.000013"))
+    assert (hit.cache_hit, hit.cost_usd, hit.status) == (True, Decimal(0), "ok")
+    assert (hit.prompt_tokens, hit.completion_tokens, hit.total_tokens) == (5, 2, 7)
+    assert (hit.provider, hit.model, hit.usage_source, hit.fallbacks) == (
+        "gemini",
+        "gemini-e2e",
+        "provider",
+        0,
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "gemini-e2e", "messages": messages("hi")},  # no temperature
+        {"model": "gemini-e2e", "messages": messages("hi"), "temperature": 0.7},
+    ],
+)
+async def test_requests_that_are_not_deterministic_bypass_the_cache(client, body):
+    redis = use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    first = await client.post("/v1/chat/completions", json=body)
+    second = await client.post("/v1/chat/completions", json=body)
+    assert first.headers["x-gateway-cache"] == second.headers["x-gateway-cache"] == "BYPASS"
+    assert route.call_count == 2
+    assert redis.calls == []
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_streaming_requests_are_never_cached(client):
+    redis = use_cache()
+    body = sse_body(gemini_event("Hel"), gemini_event("lo", "STOP"))
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
+    )
+    request = {**cacheable(), "stream": True}
+    for _ in range(2):
+        resp = await client.post("/v1/chat/completions", json=request)
+        assert resp.status_code == 200
+        assert "x-gateway-cache" not in resp.headers
+    assert route.call_count == 2
+    assert redis.calls == []
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_errors_are_never_cached(client, monkeypatch):
+    monkeypatch.setattr(settings, "retry_max_retries", 0)
+    use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        side_effect=[
+            httpx.Response(503, json=_503),
+            httpx.Response(200, json=gemini_chat_body("Recovered")),
+        ]
+    )
+    failed = await client.post("/v1/chat/completions", json=cacheable())
+    assert failed.status_code == 502
+    second = await client.post("/v1/chat/completions", json=cacheable())
+    third = await client.post("/v1/chat/completions", json=cacheable())
+    assert second.headers["x-gateway-cache"] == "MISS"
+    assert third.headers["x-gateway-cache"] == "HIT"
+    assert third.json()["choices"][0]["message"]["content"] == "Recovered"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_truncated_answers_are_not_cached(client):
+    redis = use_cache()
+    body = gemini_chat_body("Cut off")
+    body["candidates"][0]["finishReason"] = "MAX_TOKENS"
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=body)
+    )
+    first = await client.post("/v1/chat/completions", json=cacheable())
+    second = await client.post("/v1/chat/completions", json=cacheable())
+    assert first.json()["choices"][0]["finish_reason"] == "length"
+    assert first.headers["x-gateway-cache"] == second.headers["x-gateway-cache"] == "MISS"
+    assert route.call_count == 2
+    assert redis.data == {}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_different_requests_have_separate_entries(client):
+    redis = use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    a1 = await client.post("/v1/chat/completions", json=cacheable("a"))
+    b1 = await client.post("/v1/chat/completions", json=cacheable("b"))
+    a2 = await client.post("/v1/chat/completions", json=cacheable("a"))
+    assert (a1.headers["x-gateway-cache"], b1.headers["x-gateway-cache"]) == ("MISS", "MISS")
+    assert a2.headers["x-gateway-cache"] == "HIT"
+    assert len(redis.data) == 2 and route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("scope, second_status", [("key", "MISS"), ("global", "HIT")])
+async def test_the_scope_decides_whether_keys_share_entries(client, scope, second_status):
+    use_cache(scope=scope)
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    first = await client.post("/v1/chat/completions", json=cacheable())
+    assert first.headers["x-gateway-cache"] == "MISS"
+    app.dependency_overrides[require_api_key] = lambda: types.SimpleNamespace(id="other-key")
+    second = await client.post("/v1/chat/completions", json=cacheable())
+    assert second.headers["x-gateway-cache"] == second_status
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_answer_after_fallback_is_cached_under_the_requested_model(client, monkeypatch):
+    monkeypatch.setattr(settings, "retry_max_retries", 0)
+    use_cache()
+    gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body("From the fallback"))
+    )
+    body = cacheable(model="e2e-chain")
+    first = await client.post("/v1/chat/completions", json=body)
+    second = await client.post("/v1/chat/completions", json=body)
+    assert first.headers["x-gateway-provider"] == "groq"
+    assert second.headers["x-gateway-cache"] == "HIT"
+    assert second.headers["x-gateway-provider"] == "groq"
+    assert second.json()["choices"][0]["message"]["content"] == "From the fallback"
+    assert (gemini.call_count, groq.call_count) == (1, 1)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_broken_cache_never_breaks_a_request(client):
+    redis = use_cache()
+    redis.error = ConnectionError("redis is down")
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post("/v1/chat/completions", json=cacheable())
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "Hello!"
+    assert resp.headers["x-gateway-cache"] == "BYPASS"
+    (record,) = logged()
+    assert record.cache_hit is False and record.status == "ok"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_without_a_cache_nothing_changes(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post("/v1/chat/completions", json=cacheable())
+    assert resp.status_code == 200
+    assert "x-gateway-cache" not in resp.headers

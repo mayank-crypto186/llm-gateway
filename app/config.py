@@ -1,6 +1,6 @@
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
+from typing import Literal
 
 class Settings(BaseSettings):
     groq_api_key: str = ""
@@ -33,6 +33,15 @@ class Settings(BaseSettings):
     breaker_failure_threshold: int = 5
     breaker_cooldown_seconds: float = 30.0
     breaker_probe_lease_seconds: float = 90.0
+
+    # Exact-match response cache (Redis). Only non-streaming requests that send a low
+    # temperature are cached.
+    cache_enabled: bool = True
+    cache_ttl_seconds: int = 3600
+    cache_max_temperature: float = 0.0  # highest temperature that is still cached
+    cache_scope: Literal["key", "global"] = "key"  # per key (private) or shared by all keys
+    cache_max_entry_bytes: int = 262_144
+    cache_timeout_seconds: float = 0.25  # per Redis call; a slow Redis is bypassed, never waited for
 
     # Token counting. Provider-reported usage always wins; this encoding is only
     # used to estimate when a provider reports nothing. Empty disables tiktoken
