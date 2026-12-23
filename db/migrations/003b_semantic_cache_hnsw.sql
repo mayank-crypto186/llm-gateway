@@ -1,0 +1,11 @@
+-- OPTIONAL. Do not apply this yet.
+--
+-- The semantic cache looks up entries filtered by (namespace, scope) and compares the query vector against only those
+-- rows. While that is a few thousand rows or fewer an exact scan takes a millisecond or two and is always correct.
+--
+-- An HNSW index makes nearest-neighbour search fast on very large tables, but it is APPROXIMATE, and pgvector applies
+-- the namespace/scope filter AFTER the index scan, so a filtered query can return fewer rows than it should (or miss
+-- the best one). Only add it once a single namespace + scope holds tens of thousands of rows, and measure recall first
+-- (pgvector 0.8+ also offers hnsw.iterative_scan for filtered queries).
+--
+-- CREATE INDEX idx_semantic_cache_hnsw ON semantic_cache USING hnsw (embedding vector_cosine_ops);
