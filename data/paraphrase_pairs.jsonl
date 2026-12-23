@@ -1,0 +1,44 @@
+{"a": "How do I reset my password?", "b": "I forgot my password, how can I reset it?", "label": 1, "note": "paraphrase"}
+{"a": "What is the capital of France?", "b": "Which city is the capital of France?", "label": 1, "note": "paraphrase"}
+{"a": "Explain how photosynthesis works", "b": "Can you describe the process of photosynthesis?", "label": 1, "note": "paraphrase"}
+{"a": "Write a Python function to reverse a string", "b": "Give me Python code that reverses a string", "label": 1, "note": "paraphrase"}
+{"a": "How many days are in a leap year?", "b": "How long is a leap year in days?", "label": 1, "note": "paraphrase"}
+{"a": "Summarize the plot of Romeo and Juliet", "b": "Give me a short summary of the story of Romeo and Juliet", "label": 1, "note": "paraphrase"}
+{"a": "What are the benefits of regular exercise?", "b": "Why is exercising regularly good for you?", "label": 1, "note": "paraphrase"}
+{"a": "Convert 100 Fahrenheit to Celsius", "b": "What is 100 degrees Fahrenheit in Celsius?", "label": 1, "note": "paraphrase"}
+{"a": "How do I install Docker on Ubuntu?", "b": "What are the steps to set up Docker on an Ubuntu machine?", "label": 1, "note": "paraphrase"}
+{"a": "What's the difference between TCP and UDP?", "b": "How do TCP and UDP differ from each other?", "label": 1, "note": "paraphrase"}
+{"a": "Translate 'good morning' into Spanish", "b": "How do you say 'good morning' in Spanish?", "label": 1, "note": "paraphrase"}
+{"a": "Give me a recipe for chocolate chip cookies", "b": "How do I bake chocolate chip cookies?", "label": 1, "note": "paraphrase"}
+{"a": "What causes rain?", "b": "Why does it rain?", "label": 1, "note": "paraphrase"}
+{"a": "How can I improve my resume?", "b": "Any tips for making my resume better?", "label": 1, "note": "paraphrase"}
+{"a": "What is a REST API?", "b": "Can you explain what a RESTful API is?", "label": 1, "note": "paraphrase"}
+{"a": "List three uses of machine learning", "b": "Name 3 applications of machine learning", "label": 1, "note": "paraphrase"}
+{"a": "How do I center a div in CSS?", "b": "How can I center a div using CSS?", "label": 1, "note": "paraphrase"}
+{"a": "What time zone is New York in?", "b": "Which time zone does New York use?", "label": 1, "note": "paraphrase"}
+{"a": "How do I cook rice on the stove?", "b": "What is the stovetop method for cooking rice?", "label": 1, "note": "paraphrase"}
+{"a": "Is it safe to eat raw eggs?", "b": "Can you safely eat eggs raw?", "label": 1, "note": "paraphrase"}
+{"a": "How do I reset my password?", "b": "How do I reset my router?", "label": 0, "note": "hard negative: one word changes the meaning"}
+{"a": "What is the capital of France?", "b": "What is the capital of Spain?", "label": 0, "note": "hard negative: different entity"}
+{"a": "Explain how photosynthesis works", "b": "Explain how cellular respiration works", "label": 0, "note": "hard negative: related topic"}
+{"a": "Write a Python function to reverse a string", "b": "Write a Python function to sort a list", "label": 0, "note": "hard negative: same template"}
+{"a": "How many days are in a leap year?", "b": "How many days are in a normal year?", "label": 0, "note": "hard negative: different answer (366 vs 365)"}
+{"a": "Summarize the plot of Romeo and Juliet", "b": "Summarize the plot of Hamlet", "label": 0, "note": "hard negative: different work"}
+{"a": "What are the benefits of regular exercise?", "b": "What are the risks of excessive exercise?", "label": 0, "note": "hard negative: opposite angle"}
+{"a": "Convert 100 Fahrenheit to Celsius", "b": "Convert 100 Celsius to Fahrenheit", "label": 0, "note": "hard negative: reversed direction"}
+{"a": "How do I install Docker on Ubuntu?", "b": "How do I uninstall Docker on Ubuntu?", "label": 0, "note": "hard negative: opposite action"}
+{"a": "What's the difference between TCP and UDP?", "b": "What's the difference between HTTP and HTTPS?", "label": 0, "note": "hard negative: same template"}
+{"a": "Translate 'good morning' into Spanish", "b": "Translate 'good morning' into French", "label": 0, "note": "hard negative: different language"}
+{"a": "Give me a recipe for chocolate chip cookies", "b": "Give me a recipe for oatmeal cookies", "label": 0, "note": "hard negative: different dish"}
+{"a": "Is it safe to eat raw eggs?", "b": "Is it safe to eat raw fish?", "label": 0, "note": "hard negative: different food"}
+{"a": "Write a poem about the ocean", "b": "Write a poem about the mountains", "label": 0, "note": "hard negative: different subject"}
+{"a": "What is the weather like in Paris today?", "b": "What was the weather like in Paris yesterday?", "label": 0, "note": "hard negative: different day (also should never be cached)"}
+{"a": "Should I buy a laptop or a desktop?", "b": "Should I buy a laptop or a tablet?", "label": 0, "note": "hard negative: different option"}
+{"a": "How do I enable dark mode on iPhone?", "b": "How do I enable dark mode on Android?", "label": 0, "note": "hard negative: different platform"}
+{"a": "What is 15% of 200?", "b": "What is 20% of 150?", "label": 0, "note": "hard negative: different numbers"}
+{"a": "Explain recursion with examples", "b": "Explain recursion without using examples", "label": 0, "note": "hard negative: negation"}
+{"a": "Who won the 2018 World Cup?", "b": "Who won the 2022 World Cup?", "label": 0, "note": "hard negative: different year"}
+{"a": "What is the capital of France?", "b": "How do I bake bread?", "label": 0, "note": "easy negative: unrelated"}
+{"a": "Write a Python function to reverse a string", "b": "What causes rain?", "label": 0, "note": "easy negative: unrelated"}
+{"a": "How can I improve my resume?", "b": "Is it safe to eat raw eggs?", "label": 0, "note": "easy negative: unrelated"}
+{"a": "What is a REST API?", "b": "Why is exercising regularly good for you?", "label": 0, "note": "easy negative: unrelated"}

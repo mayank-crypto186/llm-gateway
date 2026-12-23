@@ -20,6 +20,7 @@ COPY requirements-dev.txt .
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --timeout 120 -r requirements-dev.txt
 COPY --chown=appuser:appuser tests ./tests
+COPY --chown=appuser:appuser data/paraphrase_pairs.jsonl ./data/
 COPY --chown=appuser:appuser tools ./tools
 COPY --chown=appuser:appuser \
     loadtests/__init__.py \

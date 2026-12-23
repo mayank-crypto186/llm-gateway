@@ -1,0 +1,4 @@
+# Semantic cache dependencies (Week 4). Install with: pip install -r requirements-embeddings.txt
+numpy>=1.26
+fastembed>=0.3        # local ONNX embeddings (recommended starting point)
+# sentence-transformers>=3.0   # optional: PyTorch alternative for the benchmark (large install)
