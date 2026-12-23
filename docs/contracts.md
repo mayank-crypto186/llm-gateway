@@ -949,6 +949,10 @@ The default cache requires an explicitly supplied temperature of 0.
 Requests without temperature, higher temperatures, streaming
 requests and n > 1 bypass the exact-match cache.
 
+- Cache storage requires `fallbacks == 0`. Successful fallback
+  responses are returned and accounted for normally, but never cached.
+- Following primary-provider recovery, the next eligible cache miss
+  can use the primary provider and store its successful response.
 - Cache key: `cache:exact:{sha256}` of the canonical request,
   including the key version, scope, client-visible model, messages
   and relevant sampling parameters.

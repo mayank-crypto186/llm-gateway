@@ -374,6 +374,11 @@ The gateway includes a Redis-backed exact-match cache for
 eligible non-streaming requests. Set `"temperature": 0` to
 enable default cache eligibility.
 
+Successful fallback-provider responses are returned normally but
+are not cached. Only responses generated without fallback are
+eligible for storage, allowing the primary provider to resume
+serving requests after recovery.
+
 Responses expose `X-Gateway-Cache`:
 
 - `MISS`: the request was forwarded to a provider.

@@ -368,7 +368,7 @@ async def chat_completions(
                 },
             )
 
-    if lookup is not None and lookup.key is not None:
+    if lookup is not None and lookup.key is not None and fallbacks == 0:
         await cache.store(lookup.key, result, target.provider, target.model, usage.source)
 
     return result

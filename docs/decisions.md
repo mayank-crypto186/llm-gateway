@@ -807,3 +807,12 @@ Limitations:
   (HTTP 504) with Redis stopped for both eligible and ineligible
   requests. The precise underlying network/retry cause remains
   to be investigated.
+
+  ### Fallback response caching
+
+Decision: Do not cache successful fallback-provider responses.
+
+Reason: Caching a fallback response under the originally requested
+model could continue serving that response after the primary provider
+recovers. Restricting storage to responses with zero fallbacks avoids
+prolonging fallback routing through cached responses.

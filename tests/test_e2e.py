@@ -1843,23 +1843,50 @@ async def test_the_scope_decides_whether_keys_share_entries(client, scope, secon
 
 @pytest.mark.asyncio
 @respx.mock
-async def test_an_answer_after_fallback_is_cached_under_the_requested_model(client, monkeypatch):
+async def test_fallback_response_is_not_cached_and_primary_can_recover(client, monkeypatch):
     monkeypatch.setattr(settings, "retry_max_retries", 0)
-    use_cache()
+    redis = use_cache()
+
     gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
-        return_value=httpx.Response(503, json=_503)
+        side_effect=[
+            httpx.Response(503, json=_503),
+            httpx.Response(200, json=gemini_chat_body("Primary recovered")),
+        ]
     )
     groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
         return_value=httpx.Response(200, json=groq_chat_body("From the fallback"))
     )
     body = cacheable(model="e2e-chain")
+
     first = await client.post("/v1/chat/completions", json=body)
-    second = await client.post("/v1/chat/completions", json=body)
+    assert first.status_code == 200
+    assert first.headers["x-gateway-cache"] == "MISS"
     assert first.headers["x-gateway-provider"] == "groq"
-    assert second.headers["x-gateway-cache"] == "HIT"
-    assert second.headers["x-gateway-provider"] == "groq"
-    assert second.json()["choices"][0]["message"]["content"] == "From the fallback"
-    assert (gemini.call_count, groq.call_count) == (1, 1)
+    assert first.headers["x-gateway-fallbacks"] == "1"
+    assert first.json()["choices"][0]["message"]["content"] == "From the fallback"
+    assert len(redis.data) == 0
+
+    second = await client.post("/v1/chat/completions", json=body)
+    assert second.status_code == 200
+    assert second.headers["x-gateway-cache"] == "MISS"
+    assert second.headers["x-gateway-provider"] == "gemini"
+    assert second.headers["x-gateway-fallbacks"] == "0"
+    assert second.json()["choices"][0]["message"]["content"] == "Primary recovered"
+    assert len(redis.data) == 1
+
+    third = await client.post("/v1/chat/completions", json=body)
+    assert third.status_code == 200
+    assert third.headers["x-gateway-cache"] == "HIT"
+    assert third.headers["x-gateway-provider"] == "gemini"
+    assert third.json()["choices"][0]["message"]["content"] == "Primary recovered"
+    assert third.headers["x-gateway-cost-usd"] == "0.0000000000"
+    assert (gemini.call_count, groq.call_count) == (2, 1)
+
+    fallback, primary, hit = logged()
+    assert (fallback.cache_hit, fallback.fallbacks, fallback.provider) == (False, 1, "groq")
+    assert (primary.cache_hit, primary.fallbacks, primary.provider) == (False, 0, "gemini")
+    assert (hit.cache_hit, hit.fallbacks, hit.provider) == (True, 0, "gemini")
+    assert hit.cost_usd == Decimal(0)
 
 
 @pytest.mark.asyncio
