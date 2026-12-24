@@ -1,0 +1,121 @@
+{"a": "What does the git rebase command do?", "b": "Can you explain what git rebase does?", "label": 1, "category": "rephrase"}
+{"a": "Convert Celsius to Kelvin", "b": "Convert Kelvin to Celsius", "label": 0, "category": "opposite"}
+{"a": "pls tell me how to reset my wifi router", "b": "Could you please explain how to reset my WiFi router?", "label": 1, "category": "casual_formal"}
+{"a": "Create a pie chart in Excel", "b": "Create a pie chart in Google Sheets", "label": 0, "category": "platform_language"}
+{"a": "Explan how a hash table works", "b": "Explain how a hash table works", "label": 1, "category": "typo"}
+{"a": "Explain how to lock a user account in Linux", "b": "Explain how to unlock a user account in Linux", "label": 0, "category": "opposite"}
+{"a": "Explain ML in simple terms", "b": "Explain machine learning in simple terms", "label": 1, "category": "abbreviation_format"}
+{"a": "Explain closures in JavaScript", "b": "Explain promises in JavaScript", "label": 0, "category": "entity_swap"}
+{"a": "Explain recursion in one sentence", "b": "Explain recursion in detail with examples", "label": 0, "category": "format_constraint"}
+{"a": "Explain recursion with examples", "b": "Explain recursion without using examples", "label": 0, "note": "hard negative: negation", "category": "opposite"}
+{"a": "Fix this bug: my loop never ends", "b": "Fix this bug: my loop skips the last item", "label": 0, "category": "scope_change"}
+{"a": "How do I fix permission denied when running a shell script?", "b": "Getting permission denied on my shell script, how do I fix it?", "label": 1, "category": "rephrase"}
+{"a": "Give me a brief overview of the Roman Empire", "b": "Give me a detailed history of the Roman Empire", "label": 0, "category": "format_constraint"}
+{"a": "Give me a recipe for chocolate chip cookies", "b": "How do I bake chocolate chip cookies?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Give me a recipe for chocolate chip cookies", "b": "Give me a recipe for oatmeal cookies", "label": 0, "note": "hard negative: different dish", "category": "entity_swap"}
+{"a": "Can you help me write a cover letter for a software engineer job?", "b": "Help me write a cover letter for a software engineer position", "label": 1, "category": "casual_formal"}
+{"a": "How do I center a div in CSS?", "b": "How can I center a div using CSS?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "How can I make my website load faster?", "b": "Tips to speed up website loading time", "label": 1, "category": "rephrase"}
+{"a": "How can I make my website load faster?", "b": "How can I make my mobile app load faster?", "label": 0, "category": "scope_change"}
+{"a": "What is inflation?", "b": "Can you explain inflation to me?", "label": 1, "category": "rephrase"}
+{"a": "What is inflation?", "b": "How can I protect my savings from inflation?", "label": 0, "category": "intent_change"}
+{"a": "How do I write a good commit message?", "b": "What makes a good git commit message?", "label": 1, "category": "rephrase"}
+{"a": "How do I write a good commit message?", "b": "How do I amend a commit message?", "label": 0, "category": "intent_change"}
+{"a": "How do I center text in HTML?", "b": "How do I center text in Microsoft Word?", "label": 0, "category": "platform_language"}
+{"a": "How do I check my Node version?", "b": "How do I check my Python version?", "label": 0, "category": "platform_language"}
+{"a": "How do I encrypt a file with GPG?", "b": "How do I decrypt a file with GPG?", "label": 0, "category": "opposite"}
+{"a": "How do I create a new git branch?", "b": "How do I delete a git branch?", "label": 0, "category": "opposite"}
+{"a": "How do I enable two-factor authentication on Gmail?", "b": "How do I disable two-factor authentication on Gmail?", "label": 0, "category": "opposite"}
+{"a": "How do I enable dark mode on iPhone?", "b": "How do I enable dark mode on Android?", "label": 0, "note": "hard negative: different platform", "category": "platform_language"}
+{"a": "How do I get better at public speaking?", "b": "Could you give me advice on improving my public speaking skills?", "label": 1, "category": "casual_formal"}
+{"a": "How do I get better at public speaking?", "b": "How do I get better at writing?", "label": 0, "category": "scope_change"}
+{"a": "How do I install Node.js on Windows?", "b": "How do I install Node.js on macOS?", "label": 0, "category": "platform_language"}
+{"a": "How do I merge two dictionaries in Python?", "b": "What's the best way to combine two Python dicts?", "label": 1, "category": "rephrase"}
+{"a": "How do I merge two dictionaries in Python?", "b": "How do I merge two lists in Python?", "label": 0, "category": "entity_swap"}
+{"a": "How do I read a file line by line in Python?", "b": "Show me how to iterate over the lines of a file in Python", "label": 1, "category": "rephrase"}
+{"a": "How do I read a file line by line in Python?", "b": "How do I read a file line by line in Java?", "label": 0, "category": "platform_language"}
+{"a": "How do I add a column to a SQL table?", "b": "How do I remove a column from a SQL table?", "label": 0, "category": "opposite"}
+{"a": "What are the symptoms of dehydration?", "b": "How can I tell if I am dehydrated?", "label": 1, "category": "rephrase"}
+{"a": "What are the symptoms of dehydration?", "b": "How do I treat dehydration?", "label": 0, "category": "intent_change"}
+{"a": "How do I install Docker on Ubuntu?", "b": "What are the steps to set up Docker on an Ubuntu machine?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "How do I install Docker on Ubuntu?", "b": "How do I uninstall Docker on Ubuntu?", "label": 0, "note": "hard negative: opposite action", "category": "opposite"}
+{"a": "How far is the Moon from Earth?", "b": "What is the distance between the Earth and the Moon?", "label": 1, "category": "word_order"}
+{"a": "How far is the Moon from Earth?", "b": "How far is Mars from Earth?", "label": 0, "category": "entity_swap"}
+{"a": "Is Python a compiled or interpreted language?", "b": "Is Python compiled or interpreted?", "label": 1, "category": "rephrase"}
+{"a": "Is Python compiled or interpreted?", "b": "How long should I boil an egg?", "label": 0, "category": "unrelated"}
+{"a": "How long does it take to hard boil an egg?", "b": "How many minutes to hard-boil an egg?", "label": 1, "category": "rephrase"}
+{"a": "How much does a MacBook Air cost?", "b": "How much does a MacBook Pro cost?", "label": 0, "category": "platform_language"}
+{"a": "Explain what a hash table is", "b": "Implement a hash table in Python", "label": 0, "category": "intent_change"}
+{"a": "How can I improve my resume?", "b": "Any tips for making my resume better?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Is it safe to eat raw eggs?", "b": "Can you safely eat eggs raw?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Is it safe to eat raw eggs?", "b": "Is it safe to eat raw fish?", "label": 0, "note": "hard negative: different food", "category": "entity_swap"}
+{"a": "How can I improve my resume?", "b": "Is it safe to eat raw eggs?", "label": 0, "note": "easy negative: unrelated", "category": "unrelated"}
+{"a": "List the planets in order from the sun", "b": "List the planets by size", "label": 0, "category": "format_constraint"}
+{"a": "List three uses of machine learning", "b": "Name 3 applications of machine learning", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Recommend a good book to read", "b": "Recommend a good movie to watch", "label": 0, "category": "scope_change"}
+{"a": "Should I buy a laptop or a desktop?", "b": "Should I buy a laptop or a tablet?", "label": 0, "note": "hard negative: different option", "category": "platform_language"}
+{"a": "Summarize the article without quoting it", "b": "Summarize the article and include quotes", "label": 0, "category": "opposite"}
+{"a": "Summarize the plot of Romeo and Juliet", "b": "Give me a short summary of the story of Romeo and Juliet", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Summarize the plot of Romeo and Juliet", "b": "Summarize the plot of Hamlet", "label": 0, "note": "hard negative: different work", "category": "entity_swap"}
+{"a": "Translate 'good morning' into Spanish", "b": "How do you say 'good morning' in Spanish?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Translate 'good morning' into Spanish", "b": "Translate 'good morning' into French", "label": 0, "note": "hard negative: different language", "category": "platform_language"}
+{"a": "Explain what a closure is in JavaScript", "b": "What are closures in JavaScript?", "label": 1, "category": "rephrase"}
+{"a": "Translate 'thank you' into German", "b": "How do you say 'thank you' in German?", "label": 1, "category": "rephrase"}
+{"a": "Translate 'thank you' into German", "b": "Translate 'thank you' into Italian", "label": 0, "category": "entity_swap"}
+{"a": "Translate 'thank you' into German", "b": "Explain what a closure is in JavaScript", "label": 0, "category": "unrelated"}
+{"a": "What are the advantages of microservices?", "b": "What are the disadvantages of microservices?", "label": 0, "category": "opposite"}
+{"a": "What are the benefits of regular exercise?", "b": "Why is exercising regularly good for you?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "What is a REST API?", "b": "Can you explain what a RESTful API is?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "What are the benefits of regular exercise?", "b": "What are the risks of excessive exercise?", "label": 0, "note": "hard negative: opposite angle", "category": "opposite"}
+{"a": "What is a REST API?", "b": "Why is exercising regularly good for you?", "label": 0, "note": "easy negative: unrelated", "category": "unrelated"}
+{"a": "What causes a headache?", "b": "What causes a migraine?", "label": 0, "category": "scope_change"}
+{"a": "How do I check which version of Node I have installed?", "b": "What command shows my installed Node.js version?", "label": 1, "category": "rephrase"}
+{"a": "What is 10% of 80?", "b": "What is 10% of 800?", "label": 0, "category": "number_change"}
+{"a": "What is 15% of 200?", "b": "What is 20% of 150?", "label": 0, "note": "hard negative: different numbers", "category": "number_change"}
+{"a": "Hey, what's 25 times 4?", "b": "What is 25 multiplied by 4?", "label": 1, "category": "casual_formal"}
+{"a": "What is a primary key in a database?", "b": "Explain primary keys in databases", "label": 1, "category": "rephrase"}
+{"a": "What is a primary key in a database?", "b": "What is a foreign key in a database?", "label": 0, "category": "entity_swap"}
+{"a": "What is k8s used for?", "b": "What is Kubernetes used for?", "label": 1, "category": "abbreviation_format"}
+{"a": "What is the best way to learn Python?", "b": "What is the best way to learn Rust?", "label": 0, "category": "scope_change"}
+{"a": "How do I stop a Docker container?", "b": "What command stops a running Docker container?", "label": 1, "category": "rephrase"}
+{"a": "Whats the captial of Japan?", "b": "What is the capital of Japan?", "label": 1, "category": "typo"}
+{"a": "What is the capital of Japan?", "b": "What is the capital of China?", "label": 0, "category": "entity_swap"}
+{"a": "How do I stop a Docker container?", "b": "How do I stop a Kubernetes pod?", "label": 0, "category": "entity_swap"}
+{"a": "How do I stop a Docker container?", "b": "What is the capital of Japan?", "label": 0, "category": "unrelated"}
+{"a": "What is the difference between a list and a tuple in Python?", "b": "How do Python lists and tuples differ?", "label": 1, "category": "rephrase"}
+{"a": "What is the difference between a list and a tuple in Python?", "b": "What is the difference between a list and a set in Python?", "label": 0, "category": "entity_swap"}
+{"a": "What is the difference between a process and a thread?", "b": "Process vs thread: what's the difference?", "label": 1, "category": "rephrase"}
+{"a": "What is the difference between a process and a thread?", "b": "What is the difference between a process and a program?", "label": 0, "category": "entity_swap"}
+{"a": "What is the best way to learn a new language?", "b": "How should I go about learning a new language?", "label": 1, "category": "rephrase"}
+{"a": "What is the best way to learn a new language?", "b": "What is the hardest language to learn?", "label": 0, "category": "intent_change"}
+{"a": "What is the speed of light?", "b": "How fast does light travel?", "label": 1, "category": "rephrase"}
+{"a": "Give me three tips for a job interview", "b": "What are 3 tips for doing well in a job interview?", "label": 1, "category": "rephrase"}
+{"a": "What is the speed of light?", "b": "What is the speed of sound?", "label": 0, "category": "entity_swap"}
+{"a": "Give me three tips for a job interview", "b": "Give me ten tips for a job interview", "label": 0, "category": "number_change"}
+{"a": "What are 3 tips for doing well in a job interview?", "b": "What is the speed of light?", "label": 0, "category": "unrelated"}
+{"a": "How do I cook rice on the stove?", "b": "What is the stovetop method for cooking rice?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Why is the sky blue?", "b": "What makes the sky look blue?", "label": 1, "category": "word_order"}
+{"a": "What is the weather like in Paris today?", "b": "What was the weather like in Paris yesterday?", "label": 0, "note": "hard negative: different day (also should never be cached)", "category": "time"}
+{"a": "What are today's top news headlines?", "b": "What were last week's top news headlines?", "label": 0, "category": "time"}
+{"a": "What's the difference between TCP and UDP?", "b": "How do TCP and UDP differ from each other?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "What's the difference between TCP and UDP?", "b": "What's the difference between HTTP and HTTPS?", "label": 0, "note": "hard negative: same template", "category": "entity_swap"}
+{"a": "How many continents are there?", "b": "What's the number of continents in the world?", "label": 1, "category": "word_order"}
+{"a": "How do I convert a string to an integer in Java?", "b": "What's the way to parse an int from a String in Java?", "label": 1, "category": "rephrase"}
+{"a": "How do I create a virtual environment in Python?", "b": "What's the way to set up a Python virtual environment?", "label": 1, "category": "rephrase"}
+{"a": "What time zone is New York in?", "b": "Which time zone does New York use?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Who is the current president of the United States?", "b": "Who was the president of the United States in 2008?", "label": 0, "category": "time"}
+{"a": "Who won the 2018 World Cup?", "b": "Who won the 2022 World Cup?", "label": 0, "note": "hard negative: different year", "category": "time"}
+{"a": "Who won the most recent Super Bowl?", "b": "Who won the Super Bowl in 2015?", "label": 0, "category": "time"}
+{"a": "Who wrote Pride and Prejudice?", "b": "Pride and Prejudice was written by whom?", "label": 1, "category": "word_order"}
+{"a": "Who wrote Pride and Prejudice?", "b": "Who wrote Sense and Sensibility?", "label": 0, "category": "entity_swap"}
+{"a": "Write a Python function to reverse a string", "b": "Give me Python code that reverses a string", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "What causes rain?", "b": "Why does it rain?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Write a Python function to reverse a string", "b": "Write a Python function to sort a list", "label": 0, "note": "hard negative: same template", "category": "entity_swap"}
+{"a": "Write a Python function to reverse a string", "b": "What causes rain?", "label": 0, "note": "easy negative: unrelated", "category": "unrelated"}
+{"a": "What is the purpose of the volatile keyword in Java?", "b": "Why does Java have the volatile keyword?", "label": 1, "category": "rephrase"}
+{"a": "Why should I use TypeScript?", "b": "Why should I avoid TypeScript?", "label": 0, "category": "opposite"}
+{"a": "What is Docker?", "b": "Why should I use Docker?", "label": 0, "category": "intent_change"}
+{"a": "Write a function to reverse a linked list in Python", "b": "Write a function to reverse a linked list in C++", "label": 0, "category": "platform_language"}
+{"a": "Write a haiku about autumn", "b": "Write a long poem about autumn", "label": 0, "category": "format_constraint"}
+{"a": "Write a SQL query to find duplicate emails", "b": "Write a MongoDB query to find duplicate emails", "label": 0, "category": "platform_language"}
+{"a": "Write a poem about the ocean", "b": "Write a poem about the mountains", "label": 0, "note": "hard negative: different subject", "category": "entity_swap"}
