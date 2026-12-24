@@ -893,6 +893,7 @@ the admin API is disabled and returns HTTP 404 admin_disabled.
 | GET | /admin/keys | 200 |
 | GET | /admin/keys/{id} | 200 |
 | POST | /admin/keys/{id}/revoke | 200 |
+| POST | /admin/cache/purge
 
 ### Key management
 
@@ -944,42 +945,122 @@ No new database migration is required.
 
 ## Response cache (exact match)
 
-The gateway caches eligible non-streaming chat responses in Redis.
-The default cache requires an explicitly supplied temperature of 0.
-Requests without temperature, higher temperatures, streaming
-requests and n > 1 bypass the exact-match cache.
+Eligible non-streaming requests may reuse previously stored
+responses from Redis.
 
-- Cache storage requires `fallbacks == 0`. Successful fallback
-  responses are returned and accounted for normally, but never cached.
-- Following primary-provider recovery, the next eligible cache miss
-  can use the primary provider and store its successful response.
-- Cache key: `cache:exact:{sha256}` of the canonical request,
-  including the key version, scope, client-visible model, messages
-  and relevant sampling parameters.
-- Scope defaults to `key`, isolating entries between API keys.
-  Global sharing is optional through CACHE_SCOPE.
-- The stored value contains the completed response, provider,
-  serving model, usage source and storage timestamp.
-- The original request is not stored separately. Responses
-  may themselves contain information from the prompt.
-- Only complete, non-empty responses with finish_reason `stop`
-  and size within CACHE_MAX_ENTRY_BYTES are stored.
-- Default TTL: 3600 seconds.
-- Eligible non-streaming requests return X-Gateway-Cache:
-  HIT, MISS or BYPASS according to the lookup outcome.
-- Cache hits return Age, original provider/model information,
-  original token usage, a fresh response ID and creation time,
-  and X-Gateway-Cost-USD: 0.0000000000.
-- Rate-limit and budget checks execute before cache lookup.
-  Hits consume request quota but incur no new spend.
-- Cache hits write usage records with cache_hit=true,
-  original token counts and zero calculated cost.
-- Redis operations use a 250 ms timeout by default.
-  After a failure, cache access is bypassed for 10 seconds.
-  Cache warnings are throttled to one per 30 seconds.
-- Unreadable entries are treated as misses.
-- Concurrent identical initial requests are not coalesced.
-  Each may independently call the upstream provider.
+Eligibility requires an explicit temperature at or below
+CACHE_MAX_TEMPERATURE, or an allowed per-request opt-in.
+
+Streaming requests, requests with n > 1, incomplete responses,
+errors, oversized entries and fallback-provider responses
+are not stored.
+
+### Cache identity and isolation
+
+- Cache keys use SHA-256 over canonical request parameters,
+  cache key version and configured scope.
+- Matching is exact, without whitespace or case normalization.
+- CACHE_SCOPE=key isolates entries by API key.
+- CACHE_SCOPE=global explicitly permits cross-key sharing.
+- Entries contain the response, serving provider, model,
+  usage source and storage metadata.
+- The original request prompt is not stored as a separate field.
+  Generated responses may themselves contain prompt content.
+
+### Per-request cache controls
+
+Requests may include the X-Gateway-Cache-Control header.
+
+| Directive | Behaviour |
+|---|---|
+| `no-store` | Bypass cache lookup and storage |
+| `no-cache` | Skip lookup and attempt to store a fresh eligible response |
+| `max-age=N` | Accept an entry only when its age is strictly less than N |
+| `ttl=N` | Override the storage lifetime of a new response |
+| `opt-in` | Permit temperature-ineligible requests when opt-in is enabled |
+
+Directive names are case-insensitive and comma-separated.
+
+Precedence is no-store, then no-cache, then max-age.
+
+TTL must be a positive integer and is capped by
+CACHE_MAX_TTL_SECONDS. max-age=0 never accepts a cached entry.
+
+Unknown directives are ignored. Repeated numeric directives
+use the last valid value.
+
+Malformed known directives and headers longer than 256
+characters return HTTP 400 with invalid_cache_control.
+
+If CACHE_ALLOW_OPT_IN=false, opt-in cannot override the
+normal temperature eligibility rules.
+
+Cache directives are ignored when the response cache is disabled.
+
+### Response headers
+
+- X-Gateway-Cache: HIT, MISS, REFRESH or BYPASS.
+- X-Gateway-Cache-Reason: no_temperature, temperature, n,
+  no_store, unhashable, unavailable or opt_in_disabled.
+- X-Gateway-Cache-TTL: remaining lifetime on a hit, or the
+  selected TTL following successful storage.
+- Age: elapsed seconds since the cached response was stored.
+
+REFRESH indicates that lookup was deliberately skipped.
+It does not guarantee that the resulting answer was stored.
+
+Streaming requests do not receive cache headers.
+
+### Accounting and request ordering
+
+Authentication, rate limiting and budget enforcement execute
+before cache lookup.
+
+A cache hit:
+
+- Makes no upstream provider call.
+- Incurs zero new calculated provider cost.
+- Consumes request quota.
+- Preserves the original token counts and provider attribution.
+- Writes a usage record with cache_hit=true and zero cost.
+
+MISS and REFRESH requests follow the normal provider and
+accounting path.
+
+Successful fallback-provider responses are not cached, allowing
+later identical requests to retry the primary provider.
+
+### Administration and failure handling
+
+POST /admin/cache/purge requires valid admin authentication.
+
+The endpoint removes only cache:exact:* entries using SCAN
+and batched UNLINK.
+
+Responses:
+
+- HTTP 200: {"deleted": N}
+- HTTP 401: invalid_admin_token
+- HTTP 409: cache_disabled
+- HTTP 503: cache_unavailable
+
+Rate-limiter and circuit-breaker state must remain unaffected.
+
+Cache operations use CACHE_TIMEOUT_SECONDS and a 10-second
+cooldown after Redis failures.
+
+Cache failures bypass the response cache but do not guarantee
+that independently dependent gateway components remain available.
+
+Unreadable cache entries are treated as misses.
+
+### Limitations
+
+- No single-flight protection for concurrent identical misses.
+- No per-key purge endpoint.
+- Cached responses may remain stale until their TTL expires.
+- Streaming responses are not cached.
+- These rules apply only to exact-match caching.
 
 ### Redis outage limitation
 

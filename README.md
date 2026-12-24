@@ -27,6 +27,8 @@ not a production-hardened billing service.
 - [x] Live rate-limit, budget and accounting acceptance verification
 - [x] Automated test suite
 - [x] Redis-backed exact-match response caching for deterministic requests
+- [x] Per-request cache controls, TTL overrides and freshness rules
+- [x] Admin-only exact-match cache invalidation
 
 ## Prerequisites
 
@@ -370,41 +372,99 @@ or production performance benchmarks.
 
 ## Caching
 
-The gateway includes a Redis-backed exact-match cache for
-eligible non-streaming requests. Set `"temperature": 0` to
-enable default cache eligibility.
+The gateway provides Redis-backed exact-match response caching
+for eligible non-streaming chat completion requests.
 
-Successful fallback-provider responses are returned normally but
-are not cached. Only responses generated without fallback are
-eligible for storage, allowing the primary provider to resume
-serving requests after recovery.
-
-Responses expose `X-Gateway-Cache`:
-
-- `MISS`: the request was forwarded to a provider.
-- `HIT`: an eligible stored response was returned.
-- `BYPASS`: the request was not cacheable or the cache was unavailable.
+Requests with `"temperature": 0` are cacheable by default.
+Clients can explicitly opt in to caching through the
+`X-Gateway-Cache-Control` request header.
 
 Cache entries are private to each API key by default and
-expire after 3600 seconds. Hits retain the original token
-counts, incur zero new calculated cost and still consume
-request quota.
+expire after 3600 seconds.
 
-Live verification:
+### Per-request cache rules
 
-```text
-Request 1: HTTP 200, MISS, cost=0.0000217500
-Request 2: HTTP 200, HIT,  cost=0.0000000000
-Request 3: HTTP 200, HIT,  cost=0.0000000000
+| Directive | Behaviour |
+|---|---|
+| `opt-in` | Explicitly enable caching for an otherwise temperature-ineligible request |
+| `no-cache` | Skip lookup and refresh the cached answer when eligible |
+| `no-store` | Bypass cache lookup and storage |
+| `max-age=N` | Accept entries younger than N seconds |
+| `ttl=N` | Set the lifetime of a newly stored response, subject to the configured cap |
+
+Multiple directives can be combined using commas.
+
+```http
+X-Gateway-Cache-Control: opt-in, ttl=60
 ```
 
-The fake-provider counter increased by only one in a separate
-six-request quota verification. The first request missed,
-four requests hit, and the sixth was rejected with HTTP 429.
+Malformed known directives return HTTP 400 with
+`invalid_cache_control`. Unknown directives are ignored.
 
-A cache-specific Redis outage test verified timeout and
-cooldown behavior. Full gateway availability during a Redis
-outage remains limited by the observed provider timeouts.
+Streaming requests and requests with `n > 1` are never cached.
+Successful fallback-provider responses are not stored.
+
+### Cache response headers
+
+| Header | Description |
+|---|---|
+| `X-Gateway-Cache` | HIT, MISS, REFRESH or BYPASS |
+| `X-Gateway-Cache-Reason` | Reason for bypassing the cache |
+| `X-Gateway-Cache-TTL` | Remaining TTL on hits or configured lifetime after successful storage |
+| `Age` | Age of a cached response in seconds |
+
+Cache hits retain the original token counts, incur zero new
+calculated cost and still consume request quota. Authentication,
+rate-limit and budget checks run before cache lookup.
+
+### Cache administration
+
+Administrators can purge all exact-match cache entries:
+
+```bash
+curl -X POST http://localhost:8000/admin/cache/purge \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Only keys matching `cache:exact:*` are removed.
+
+The endpoint returns HTTP 401 without valid admin authentication,
+HTTP 409 when caching is disabled, and HTTP 503 when cache
+storage is unavailable.
+
+### Live verification
+
+Verified using the local fake-provider stack:
+
+```text
+Without temperature:      BYPASS
+Explicit opt-in:          MISS -> HIT
+no-cache:                 REFRESH
+no-store:                 BYPASS
+max-age=1:                MISS after 2 seconds
+ttl=5:                    MISS -> HIT -> MISS
+Maximum TTL:              86400 seconds
+Invalid TTL:              HTTP 400
+Unauthorized purge:       HTTP 401
+Disabled-cache purge:     HTTP 409
+```
+
+Purge verification:
+
+```text
+Cache entries before:     2
+Cache entries after:      0
+Other Redis entries:     87 -> 87
+Fake-provider requests:   9 -> 10
+Post-purge requests:      MISS -> HIT
+Cache-hit cost:           0.0000000000
+```
+
+Cache-specific Redis failure handling uses bounded timeouts
+and a cooldown period. Full gateway availability during Redis
+outages is not guaranteed.
+
+Semantic caching is not enabled by this implementation.
 
 ## Configuration
 
@@ -444,6 +504,8 @@ management, not global environment variables.
 | `CACHE_SCOPE` | key; optional global |
 | `CACHE_MAX_ENTRY_BYTES` | 262144 bytes |
 | `CACHE_TIMEOUT_SECONDS` | 0.25 seconds |
+| `CACHE_MAX_TTL_SECONDS` | 86400 seconds |
+| `CACHE_ALLOW_OPT_IN` | true |
 ## Running Tests
 
 Week 3 Day 7 verification on main (`3a051f6`) recorded **1,260 passing tests,

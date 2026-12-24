@@ -2,7 +2,8 @@ import dataclasses
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-
+from app.cache import KEY_PREFIX, ExactCache
+from tests.helpers.fake_redis import FakeRedis
 import httpx
 import pytest
 import pytest_asyncio
@@ -386,3 +387,50 @@ async def test_maximum_supported_budget_values_are_accepted(
     assert Decimal(body["monthly_budget"]) == Decimal(
         "99999999.9999"
     )
+
+# ---------- cache purge ----------
+@pytest_asyncio.fixture
+async def cache_redis():
+    redis = FakeRedis()
+    for i in range(3):
+        redis.data[f"{KEY_PREFIX}{i:064x}"] = b"x"
+    redis.data["cb:gemini"] = b"breaker state"
+    gateway_app.state.cache = ExactCache(
+        redis, ttl=60, max_ttl=3600, max_entry_bytes=1000, timeout=1.0,
+        scope="key", max_temperature=0.0, allow_opt_in=True,
+    )
+    yield redis
+    gateway_app.state.cache = None
+
+
+@pytest.mark.asyncio
+async def test_purge_needs_the_admin_token(client, store, cache_redis):
+    assert (await client.post("/admin/cache/purge")).status_code == 401
+    assert len(cache_redis.data) == 4
+
+
+@pytest.mark.asyncio
+async def test_purge_deletes_cached_answers_and_nothing_else(client, store, cache_redis, caplog):
+    caplog.set_level(logging.INFO)
+    resp = await client.post("/admin/cache/purge", headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.json() == {"deleted": 3}
+    assert list(cache_redis.data) == ["cb:gemini"]
+    assert any("admin_cache_purged" in m and "deleted=3" in m for m in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_purge_when_the_cache_is_disabled(client, store):
+    gateway_app.state.cache = None
+    resp = await client.post("/admin/cache/purge", headers=AUTH)
+    assert resp.status_code == 409
+    assert resp.json()["error"]["code"] == "cache_disabled"
+
+
+@pytest.mark.asyncio
+async def test_purge_reports_a_redis_failure_without_leaking_details(client, store, cache_redis):
+    cache_redis.error = ConnectionError("redis://secret-host:6379 refused")
+    resp = await client.post("/admin/cache/purge", headers=AUTH)
+    assert resp.status_code == 503
+    assert resp.json()["error"]["code"] == "cache_unavailable"
+    assert "secret-host" not in resp.text

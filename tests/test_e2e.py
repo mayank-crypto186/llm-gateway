@@ -1676,10 +1676,15 @@ async def test_a_failing_usage_logger_never_breaks_a_request(client):
     assert resp.status_code == 200
 
 # ---------- exact-match cache ----------
-def use_cache(**overrides) -> FakeRedis:
+def use_cache(clock=None, **overrides) -> FakeRedis:
     redis = FakeRedis()
-    options = dict(ttl=60, max_entry_bytes=100_000, timeout=1.0, scope="key", max_temperature=0.0)
+    options = dict(
+        ttl=60, max_ttl=86_400, max_entry_bytes=100_000, timeout=1.0,
+        scope="key", max_temperature=0.0, allow_opt_in=True,
+    )
     options.update(overrides)
+    if clock is not None:
+        options["clock"] = clock
     app.state.cache = ExactCache(redis, **options)
     return redis
 
@@ -1914,3 +1919,181 @@ async def test_without_a_cache_nothing_changes(client):
     resp = await client.post("/v1/chat/completions", json=cacheable())
     assert resp.status_code == 200
     assert "x-gateway-cache" not in resp.headers
+
+class FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+# ---------- cache rules ----------
+CHAT = "/v1/chat/completions"
+CC = "X-Gateway-Cache-Control"
+
+
+def answers(*texts):
+    return [httpx.Response(200, json=gemini_chat_body(text)) for text in texts]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_opt_in_caches_a_request_that_has_no_temperature(client):
+    use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    body = {"model": "gemini-e2e", "messages": messages("hi")}  # no temperature
+    plain = await client.post(CHAT, json=body)
+    assert plain.headers["x-gateway-cache"] == "BYPASS"
+    assert plain.headers["x-gateway-cache-reason"] == "no_temperature"
+
+    first = await client.post(CHAT, json=body, headers={CC: "opt-in"})
+    second = await client.post(CHAT, json=body, headers={CC: "opt-in"})
+    assert first.headers["x-gateway-cache"] == "MISS"
+    assert second.headers["x-gateway-cache"] == "HIT"
+    assert route.call_count == 2  # the plain request, and the first opted-in one
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_opt_in_can_be_switched_off(client):
+    use_cache(allow_opt_in=False)
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    body = {"model": "gemini-e2e", "messages": messages("hi")}
+    resp = await client.post(CHAT, json=body, headers={CC: "opt-in"})
+    assert resp.headers["x-gateway-cache"] == "BYPASS"
+    assert resp.headers["x-gateway-cache-reason"] == "opt_in_disabled"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_no_store_neither_reads_nor_writes(client):
+    use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        side_effect=answers("A", "B")
+    )
+    first = await client.post(CHAT, json=cacheable())
+    skipped = await client.post(CHAT, json=cacheable(), headers={CC: "no-store"})
+    assert first.headers["x-gateway-cache"] == "MISS"
+    assert skipped.headers["x-gateway-cache"] == "BYPASS"
+    assert skipped.headers["x-gateway-cache-reason"] == "no_store"
+    assert skipped.json()["choices"][0]["message"]["content"] == "B"  # a fresh answer, not stored
+    third = await client.post(CHAT, json=cacheable())
+    assert third.headers["x-gateway-cache"] == "HIT"
+    assert third.json()["choices"][0]["message"]["content"] == "A"  # the stored answer is unchanged
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_no_cache_gets_a_fresh_answer_and_refreshes_the_entry(client):
+    use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        side_effect=answers("A", "B")
+    )
+    await client.post(CHAT, json=cacheable())
+    refreshed = await client.post(CHAT, json=cacheable(), headers={CC: "no-cache"})
+    assert refreshed.headers["x-gateway-cache"] == "REFRESH"
+    assert refreshed.headers["x-gateway-cache-ttl"] == "60"
+    assert refreshed.json()["choices"][0]["message"]["content"] == "B"
+    after = await client.post(CHAT, json=cacheable())
+    assert after.headers["x-gateway-cache"] == "HIT"
+    assert after.json()["choices"][0]["message"]["content"] == "B"
+    assert route.call_count == 2
+    cache_hits = [r.cache_hit for r in logged()]
+    assert cache_hits == [False, False, True]  # a refresh is a normal, paid request
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_max_age_rejects_entries_that_are_too_old(client):
+    clock = FakeClock()
+    use_cache(clock=clock)
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        side_effect=answers("A", "B")
+    )
+    await client.post(CHAT, json=cacheable())
+    clock.advance(30)
+    too_old = await client.post(CHAT, json=cacheable(), headers={CC: "max-age=10"})
+    assert too_old.headers["x-gateway-cache"] == "MISS"
+    assert too_old.json()["choices"][0]["message"]["content"] == "B"
+    fresh_enough = await client.post(CHAT, json=cacheable(), headers={CC: "max-age=60"})
+    assert fresh_enough.headers["x-gateway-cache"] == "HIT"
+    assert fresh_enough.json()["choices"][0]["message"]["content"] == "B"  # the entry was replaced
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_per_request_ttl_is_applied_and_capped(client):
+    redis = use_cache(max_ttl=3600)
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    short = await client.post(CHAT, json=cacheable("a"), headers={CC: "ttl=120"})
+    capped = await client.post(CHAT, json=cacheable("b"), headers={CC: "ttl=999999"})
+    assert short.headers["x-gateway-cache-ttl"] == "120"
+    assert capped.headers["x-gateway-cache-ttl"] == "3600"
+    assert sorted(redis.ttls.values()) == [120, 3600]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_hit_reports_its_age_and_remaining_ttl(client):
+    clock = FakeClock()
+    use_cache(clock=clock)
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    first = await client.post(CHAT, json=cacheable())
+    assert first.headers["x-gateway-cache-ttl"] == "60"
+    clock.advance(25)
+    hit = await client.post(CHAT, json=cacheable())
+    assert (hit.headers["age"], hit.headers["x-gateway-cache-ttl"]) == ("25", "35")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_malformed_header_is_a_400_and_reaches_no_provider(client):
+    use_cache()
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(CHAT, json=cacheable(), headers={CC: "max-age=abc"})
+    assert resp.status_code == 400
+    error = resp.json()["error"]
+    assert (error["code"], error["type"]) == ("invalid_cache_control", "invalid_request_error")
+    assert "abc" not in error["message"]
+    assert not route.called
+    (record,) = logged()
+    assert (record.status, record.error_code) == ("error", "invalid_cache_control")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_the_header_is_ignored_when_the_cache_is_disabled(client):
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(CHAT, json=cacheable(), headers={CC: "max-age=abc"})
+    assert resp.status_code == 200
+    assert "x-gateway-cache" not in resp.headers
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_unknown_directives_are_ignored(client):
+    use_cache()
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Hello!"))
+    )
+    resp = await client.post(CHAT, json=cacheable(), headers={CC: "some-future-directive=1"})
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-cache"] == "MISS"

@@ -457,3 +457,55 @@ Known limitations:
 - Streaming responses are not cached.
 - Semantic caching and advanced cache rules are deferred
   to subsequent Week 4 tasks.
+
+### Week 4 Day 2 — Person A: Per-request cache rules
+
+Verification recorded on 2026-12-24.
+
+- [x] Implemented X-Gateway-Cache-Control directive parsing.
+- [x] Implemented opt-in, no-cache, no-store, max-age and ttl.
+- [x] Added strict validation of malformed known directives.
+- [x] Added configurable maximum TTL and opt-in settings.
+- [x] Added cache bypass reasons and TTL response headers.
+- [x] Implemented authenticated exact-cache purge endpoint.
+- [x] Preserved Day 1 fallback-provider storage restriction.
+- [x] Preserved cache-hit accounting and request-check ordering.
+- [x] Focused regression suite: 254 passed in 40.13 seconds.
+- [x] Full regression suite: 1,418 passed, 0 failed,
+      0 skipped in 220.21 seconds.
+- [x] Real PostgreSQL integration enabled.
+- [x] Compilation, Pyflakes and dependency checks passed.
+- [x] All nine live cache-rule scenarios passed.
+- [x] Explicit opt-in verified: MISS followed by HIT.
+- [x] no-cache returned REFRESH.
+- [x] no-store returned BYPASS.
+- [x] max-age freshness rejection verified.
+- [x] Five-second TTL expiration verified.
+- [x] Maximum TTL clamped to 86400 seconds.
+- [x] Invalid TTL returned HTTP 400.
+- [x] Streaming responses carried no cache headers.
+- [x] Unauthorized purge returned HTTP 401.
+- [x] Authenticated purge removed two exact-cache entries.
+- [x] Other Redis entries remained unchanged: 87 before and after.
+- [x] Post-purge requests returned MISS followed by HIT.
+- [x] Fake-provider counter increased from 9 to 10.
+- [x] Cache-hit cost verified as $0.0000000000.
+- [x] Disabled-cache purge returned HTTP 409 cache_disabled.
+- [x] Both requests with caching disabled returned HTTP 200.
+- [x] Normal cost calculation remained active when caching was disabled.
+- [x] Original cache configuration restored.
+- [x] PostgreSQL and Redis readiness verified.
+- [x] Temporary test key revoked; zero active test keys.
+- [x] Three existing dependency deprecation warnings documented.
+- [x] README, contracts, decisions and configuration example updated.
+- [ ] Integrate latest main and rerun combined regression suite.
+- [ ] Complete final self-review.
+- [ ] Open PR and obtain teammate approval.
+- [ ] Merge into main.
+
+Known limitations:
+- No per-key purge or single-flight protection.
+- Streaming responses are not cached.
+- Semantic caching is outside this task.
+- Live verification used a fake provider, not real upstream
+  Gemini or Groq services.

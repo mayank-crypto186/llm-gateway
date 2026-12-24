@@ -305,6 +305,20 @@ async def revoke_key(key_id: KeyId, store: KeyStore = Depends(get_store)):
     logger.info("admin_key_revoked id=%s name=%r", record.id, record.name)
     return key_out(record)
 
+@router.post("/cache/purge")
+async def purge_cache(request: Request):
+    """Delete every cached answer. Only cache:exact:* keys are touched: the rate limiter's
+    and the breaker's keys live in the same Redis and are left alone."""
+    cache = getattr(request.app.state, "cache", None)
+    if cache is None:
+        raise AdminError(409, "cache_disabled", "The response cache is not enabled")
+    try:
+        deleted = await cache.purge()
+    except Exception:
+        logger.exception("admin_cache_purge_failed")
+        raise AdminError(503, "cache_unavailable", "Could not reach the cache", "api_error")
+    logger.info("admin_cache_purged deleted=%d", deleted)
+    return {"deleted": deleted}
 
 # ---------- wiring ----------
 def register_admin(app) -> None:
