@@ -403,3 +403,57 @@ Actual verifier output:
 
 See the [v0.3 release notes](releases/v0.3.md) for detailed
 verification results, upgrade requirements and follow-ups.
+
+## Week 4
+
+### Week 4 Day 1 — Person A: Exact-match response cache
+
+- [x] Redis-backed exact-match cache implemented.
+- [x] Configurable TTL, scope, eligibility, entry size and timeout.
+- [x] Canonical SHA-256 cache key construction.
+- [x] Per-key cache isolation.
+- [x] Cache startup and shutdown integrated.
+- [x] Cache lookup after authentication, rate-limit and budget checks.
+- [x] Cache storage after response usage settlement.
+- [x] Streaming and non-deterministic request bypass.
+- [x] Live MISS, HIT, HIT sequence verified.
+- [x] Increasing Age header verified.
+- [x] Fake-provider request counter increased by exactly one during the quota test.
+- [x] Redis entry contained the fake response without the original test prompt.
+- [x] Default TTL of 3600 seconds verified.
+- [x] Short TTL test: MISS, HIT, MISS after expiration.
+- [x] PostgreSQL cache-hit flags and original token counts verified.
+- [x] Budget test: 10 requests, 1 paid request and 9 zero-cost hits.
+- [x] PostgreSQL and Redis spend matched at $0.0000217500.
+- [x] Rate-limit test: 5 admitted, 1 rejected with HTTP 429.
+- [x] Redis failure: first cache lookup bypassed in 0.2527 s.
+- [x] Cooldown: second cache lookup bypassed in 0.0002 s.
+- [x] One cache Redis error recorded across both lookups.
+- [x] Cache recovered after Redis restarted.
+- [x] Default cache configuration restored.
+- [x] All three temporary test keys revoked; zero active keys.
+- [x] Focused cache and integration suite: 287 passed.
+- [x] Full regression suite: 1,319 passed, 0 failed,0 skipped in 173.70s.
+- [x] Real PostgreSQL integration verified.
+- [x] Three existing dependency deprecation warnings documented.
+- [x] Git whitespace checks passed.
+- [x] Integrated latest main, including PR #44.
+- [x] Addressed peer-review concern about fallback response caching.
+- [x] Restricted cache storage to successful responses with zero fallbacks.
+- [x] Verified fallback MISS, recovered primary MISS, subsequent HIT.
+- [x] Verified provider attribution and cache-hit usage accounting.
+- [x] Combined focused suite: 168 passed.
+- [x] Combined regression suite: 1,339 passed, 0 failed,
+      0 skipped in 185.26 seconds.
+- [x] Real PostgreSQL integration passed.
+- [x] Compilation, Pyflakes, dependency and whitespace checks passed.
+- [ ] Teammate re-review and final approval.
+- [ ] PR merged into main.
+Known limitations:
+- Full gateway Redis outage tests returned HTTP 504 with
+  provider_timeout for both cache-eligible and cache-ineligible
+  requests. Cache-specific failure handling passed.
+- Concurrent identical first requests are not coalesced.
+- Streaming responses are not cached.
+- Semantic caching and advanced cache rules are deferred
+  to subsequent Week 4 tasks.

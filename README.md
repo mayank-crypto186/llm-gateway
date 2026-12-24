@@ -26,6 +26,7 @@ not a production-hardened billing service.
 - [x] Single-instance and multi-instance load verification
 - [x] Live rate-limit, budget and accounting acceptance verification
 - [x] Automated test suite
+- [x] Redis-backed exact-match response caching for deterministic requests
 
 ## Prerequisites
 
@@ -367,6 +368,44 @@ These tests demonstrate observed correctness in an isolated
 local environment, not strict concurrent spending guarantees
 or production performance benchmarks.
 
+## Caching
+
+The gateway includes a Redis-backed exact-match cache for
+eligible non-streaming requests. Set `"temperature": 0` to
+enable default cache eligibility.
+
+Successful fallback-provider responses are returned normally but
+are not cached. Only responses generated without fallback are
+eligible for storage, allowing the primary provider to resume
+serving requests after recovery.
+
+Responses expose `X-Gateway-Cache`:
+
+- `MISS`: the request was forwarded to a provider.
+- `HIT`: an eligible stored response was returned.
+- `BYPASS`: the request was not cacheable or the cache was unavailable.
+
+Cache entries are private to each API key by default and
+expire after 3600 seconds. Hits retain the original token
+counts, incur zero new calculated cost and still consume
+request quota.
+
+Live verification:
+
+```text
+Request 1: HTTP 200, MISS, cost=0.0000217500
+Request 2: HTTP 200, HIT,  cost=0.0000000000
+Request 3: HTTP 200, HIT,  cost=0.0000000000
+```
+
+The fake-provider counter increased by only one in a separate
+six-request quota verification. The first request missed,
+four requests hit, and the sixth was rejected with HTTP 429.
+
+A cache-specific Redis outage test verified timeout and
+cooldown behavior. Full gateway availability during a Redis
+outage remains limited by the observed provider timeouts.
+
 ## Configuration
 
 See [`.env.example`](.env.example) for the full example. Defaults below are
@@ -399,7 +438,12 @@ management, not global environment variables.
 | `ADMIN_TOKEN` | Empty; a private token of 32+ characters enables admin |
 | `LOADTEST_FAKE_ONLY` | false; enabled by the isolated fake-provider overlay only |
 | `TEST_DATABASE_URL` | Optional isolated PostgreSQL DSN for the real-table integration test |
-
+| `CACHE_ENABLED` | true |
+| `CACHE_TTL_SECONDS` | 3600 seconds |
+| `CACHE_MAX_TEMPERATURE` | 0.0 |
+| `CACHE_SCOPE` | key; optional global |
+| `CACHE_MAX_ENTRY_BYTES` | 262144 bytes |
+| `CACHE_TIMEOUT_SECONDS` | 0.25 seconds |
 ## Running Tests
 
 Week 3 Day 7 verification on main (`3a051f6`) recorded **1,260 passing tests,

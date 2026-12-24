@@ -15,7 +15,7 @@ See `app/providers/base.py`. Owner: Person A.
 - `gw:spend:{api_key_id}:d:{YYYYMMDD}` — daily spend in UTC (Person B)
 - `gw:spend:{api_key_id}:m:{YYYYMM}` — monthly spend in UTC (Person B)
 - `cb:{provider}` — circuit breaker state (Person A)
-- `cache:exact:{hash}` — exact-match cache (Person A)
+- `cache:exact:{sha256}` — exact-match cache (Person A)
 - `cache:sem:{id}` — semantic cache entries (Person A)
 
 ## Chat budgets (Week 3 Day 4)
@@ -787,7 +787,7 @@ PostgreSQL table.
 | `usage_source` | `provider`, `estimated` or NULL |
 | `cost_usd` | Calculated Decimal cost, or NULL when unknown |
 | `latency_ms` | Request processing duration in milliseconds |
-| `cache_hit` | Gateway response-cache indicator |
+| `cache_hit` | True for responses served from the response cache; false otherwise. |
 
 Usage records do not contain raw API keys, prompts or
 completion content.
@@ -941,3 +941,56 @@ The admin API uses the existing api_keys table:
 - revoked_at
 
 No new database migration is required.
+
+## Response cache (exact match)
+
+The gateway caches eligible non-streaming chat responses in Redis.
+The default cache requires an explicitly supplied temperature of 0.
+Requests without temperature, higher temperatures, streaming
+requests and n > 1 bypass the exact-match cache.
+
+- Cache storage requires `fallbacks == 0`. Successful fallback
+  responses are returned and accounted for normally, but never cached.
+- Following primary-provider recovery, the next eligible cache miss
+  can use the primary provider and store its successful response.
+- Cache key: `cache:exact:{sha256}` of the canonical request,
+  including the key version, scope, client-visible model, messages
+  and relevant sampling parameters.
+- Scope defaults to `key`, isolating entries between API keys.
+  Global sharing is optional through CACHE_SCOPE.
+- The stored value contains the completed response, provider,
+  serving model, usage source and storage timestamp.
+- The original request is not stored separately. Responses
+  may themselves contain information from the prompt.
+- Only complete, non-empty responses with finish_reason `stop`
+  and size within CACHE_MAX_ENTRY_BYTES are stored.
+- Default TTL: 3600 seconds.
+- Eligible non-streaming requests return X-Gateway-Cache:
+  HIT, MISS or BYPASS according to the lookup outcome.
+- Cache hits return Age, original provider/model information,
+  original token usage, a fresh response ID and creation time,
+  and X-Gateway-Cost-USD: 0.0000000000.
+- Rate-limit and budget checks execute before cache lookup.
+  Hits consume request quota but incur no new spend.
+- Cache hits write usage records with cache_hit=true,
+  original token counts and zero calculated cost.
+- Redis operations use a 250 ms timeout by default.
+  After a failure, cache access is bypassed for 10 seconds.
+  Cache warnings are throttled to one per 30 seconds.
+- Unreadable entries are treated as misses.
+- Concurrent identical initial requests are not coalesced.
+  Each may independently call the upstream provider.
+
+### Redis outage limitation
+
+Live isolated testing confirmed that a failed cache lookup
+returned BYPASS in 0.2527 seconds and the following lookup
+returned BYPASS in 0.0002 seconds, recording only one Redis error.
+
+During a complete Redis service outage, gateway chat requests
+returned HTTP 504 (provider_timeout) for both cache-eligible
+and cache-ineligible requests. Cache lookup itself failed open
+as designed. The broader provider connectivity and retry
+behavior remains a follow-up.
+
+Cache operation recovered after Redis restarted.

@@ -780,3 +780,39 @@ Limitations:
   tests, but monetary budget enforcement remains soft under
   concurrency and does not guarantee a strict spending cap.
 - Three existing dependency deprecation warnings remain.
+
+## Week 4 Day 1 — Exact-match response cache
+
+- **Low-temperature eligibility:** Require an explicitly supplied
+  low temperature to avoid replacing intentionally random
+  generation with a previously stored response.
+- **Per-key scope by default:** Prevent one client's cache
+  activity from revealing another client's matching requests.
+- **Canonical request hashing:** Use SHA-256 so Redis keys do
+  not contain raw prompts or API credentials.
+- **Complete responses only:** Do not cache failed, truncated,
+  filtered or empty completions.
+- **Original usage, zero cost:** Preserve the token counts
+  represented by the answer while recording zero new spend
+  for cache hits.
+- **Rate-limit integration:** Cached responses still consume
+  request quota. Existing budget checks also remain active.
+- **Redis failure handling:** Bound cache lookup and storage
+  delays with a timeout and cooldown, rather than allowing
+  the cache to block every request during an outage.
+- **No single-flight:** Concurrent first requests can all miss.
+  Distributed request coalescing is deferred.
+- **Known outage limitation:** Cache-specific fail-open behavior
+  passed. The full gateway nevertheless returned provider_timeout
+  (HTTP 504) with Redis stopped for both eligible and ineligible
+  requests. The precise underlying network/retry cause remains
+  to be investigated.
+
+  ### Fallback response caching
+
+Decision: Do not cache successful fallback-provider responses.
+
+Reason: Caching a fallback response under the originally requested
+model could continue serving that response after the primary provider
+recovers. Restricting storage to responses with zero fallbacks avoids
+prolonging fallback routing through cached responses.

@@ -34,6 +34,7 @@ from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 from app.streaming import stream_response
 from app.admin import register_admin, setup_admin
 from app.tokens import apply_usage, start_encoder_loading
+from app.cache import serve_cache_hit, start_cache, stop_cache
 from app.usage_log import (
     UsageContext,
     build_record,
@@ -57,6 +58,7 @@ async def lifespan(app: FastAPI):
         app.state.rate_limiter = None
         app.state.breaker_store = None
         app.state.usage_logger = None
+        app.state.cache = None
         app.state.loadtest_fake_only = False
 
         # An absent Redis attribute denotes an unconfigured client.
@@ -151,6 +153,9 @@ async def lifespan(app: FastAPI):
             app.state.router,
         )
 
+        # Shut down the cache after usage logging and before shared Redis.
+        cleanup.push_async_callback(stop_cache, app)
+
         # Register usage logger cleanup before initialization.
         # AsyncExitStack executes callbacks in reverse registration order,
         # so usage records are flushed before the database pool closes.
@@ -161,6 +166,7 @@ async def lifespan(app: FastAPI):
 
         await start_usage_logging(app)
         setup_admin(app)
+        await start_cache(app)
 
         # Initialize token estimation in the background.
         start_encoder_loading()
@@ -228,8 +234,11 @@ async def chat_completions(
     ctx = None
     budget = getattr(request.app.state, "budget_tracker", None)
 
-    if getattr(request.app.state, "usage_logger", None) is not None or (
-        req.stream and budget is not None
+    # Cache hits need a usage context even when the usage writer is disabled.
+    if (
+        getattr(request.app.state, "usage_logger", None) is not None
+        or (req.stream and budget is not None)
+        or (not req.stream and getattr(request.app.state, "cache", None) is not None)
     ):
         ctx = UsageContext(
             key_id=str(api_key.id),
@@ -274,6 +283,13 @@ async def chat_completions(
                     update={"model": target.model}
                 )
             )
+
+    cache = getattr(request.app.state, "cache", None)
+    lookup = await cache.lookup(req, ctx.key_id) if cache is not None else None
+    if lookup is not None:
+        response.headers["X-Gateway-Cache"] = lookup.status
+        if lookup.entry is not None:
+            return serve_cache_hit(request, response, ctx, lookup.entry)
 
     result, target, fallbacks = await call_with_fallback(
         targets,
@@ -351,5 +367,8 @@ async def chat_completions(
                     "error_type": type(exc).__name__,
                 },
             )
+
+    if lookup is not None and lookup.key is not None and fallbacks == 0:
+        await cache.store(lookup.key, result, target.provider, target.model, usage.source)
 
     return result

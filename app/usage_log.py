@@ -187,6 +187,7 @@ def build_record(
     usage=None,  # a TokenUsage, or None when no tokens were counted
     cost: Decimal | None = None,
     error_code: str | None = None,
+    cache_hit: bool = False,
 ) -> UsageRecord:
     return UsageRecord(
         key_id=ctx.key_id,
@@ -204,6 +205,7 @@ def build_record(
         usage_source=usage.source if usage else None,
         cost_usd=cost,
         latency_ms=elapsed_ms(ctx.started),
+        cache_hit=cache_hit,
     )
 
 
