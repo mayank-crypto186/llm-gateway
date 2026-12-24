@@ -221,6 +221,16 @@ def _vector(value, dim: int) -> np.ndarray:
     array = np.asarray(value)
     if array.shape != (dim,) or array.dtype.kind not in "iuf":
         raise ValueError("Expected one numeric vector of the configured dimension")
+    if not np.isfinite(array).all() or not array.any():
+        raise ValueError("Cosine vectors must be finite and nonzero")
+    # A positive common scale preserves cosine. Keep float32 squared norms
+    # normal and leave headroom for summing up to MAX_DIM components.
+    array = array.astype(np.float64, copy=False)
+    peak = np.max(np.abs(array))
+    limits = np.finfo(np.float32)
+    if peak < math.sqrt(limits.tiny) or peak > math.sqrt(float(limits.max) / (2 * dim)):
+        with np.errstate(under="ignore"):
+            array = array / peak
     with np.errstate(over="ignore", under="ignore"):
         array = array.astype(np.float32, copy=False)
     if not np.isfinite(array).all() or not array.any():

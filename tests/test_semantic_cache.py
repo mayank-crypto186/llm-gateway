@@ -346,6 +346,34 @@ def test_vector_literal_format():
     assert vector_literal(np.array([1, 0.5, -0.25]), 3) == "[1,0.5,-0.25]"
 
 
+@pytest.mark.parametrize("scale", [1e-300, 1e-30, 1e30, 1e300])
+def test_extreme_vector_cosine_after_serialization(scale):
+    def encoded(values):
+        literal = vector_literal(np.array(values, dtype=float) * scale, DIM)
+        return np.array(json.loads(literal), dtype=np.float32)
+
+    a = encoded([1, .5, 0, 0])
+    for values, expected in [([1, .5, 0, 0], 1), ([-.5, 1, 0, 0], 0),
+                             ([-1, -.5, 0, 0], -1)]:
+        b = encoded(values)
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            score = float(a @ b) / math.sqrt(float(a @ a) * float(b @ b))
+        assert math.isfinite(score)
+        assert score == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize("scale", [1e-300, 1e-30, 1e30, 1e300])
+async def test_pgvector_extreme_cosine(cache, embedder, scale):
+    embedder.table["aligned"] = np.array([scale, scale, 0, 0])
+    embedder.table["orthogonal"] = np.array([-scale, scale, 0, 0])
+    await cache.store(K1, SCOPE, "stored", RESPONSE, embedding=embedder.table["aligned"])
+    aligned = await cache.lookup(K1, SCOPE, "aligned")
+    assert aligned.hit is not None and aligned.hit.score == pytest.approx(1, abs=1e-6)
+    orthogonal = await cache.lookup(K1, SCOPE, "orthogonal")
+    assert orthogonal.outcome == LookupOutcome.MISS
+    assert orthogonal.best_score == pytest.approx(0, abs=1e-6)
+
+
 def test_migration_file_matches_the_schema_in_code():
     sql = (Path(__file__).resolve().parents[1] / "db/migrations/003_semantic_cache.sql").read_text()
     assert sql == schema_sql(384)
