@@ -468,6 +468,17 @@ outages is not guaranteed.
 
 Semantic caching is not enabled by this implementation.
 
+### Experimental semantic cache (Week 4 Day 3)
+
+The request hook is available for controlled tests with the existing pgvector
+storage. Production semantic reuse remains disabled because no embedding model
+has met the precision target. Exact matching remains first. The experimental
+hook supports strict per-key context isolation, pointer-based retrieval, and
+the `no-semantic` cache-control directive. Exact hits report
+`X-Gateway-Cache-Match: exact`; a controlled semantic hit reports `semantic`
+and its similarity. Both use the existing zero-cost hit accounting.
+See [the contracts](docs/contracts.md) for limitations and test-only setup.
+
 ## Configuration
 
 See [`.env.example`](.env.example) for the full example. Defaults below are

@@ -1083,3 +1083,43 @@ as designed. The broader provider connectivity and retry
 behavior remains a follow-up.
 
 Cache operation recovered after Redis restarted.
+
+## Experimental semantic cache hook (Week 4 Day 3)
+
+Exact matching remains first. Only an eligible exact MISS may search the semantic
+backend; REFRESH may index a fresh answer without searching. no-store, no-semantic,
+streaming, global scope and ineligible requests cannot use semantic matching.
+Only a plain string final user message (nonblank, at most 2000 characters by default)
+may vary. Earlier messages, final role/name, API-key UUID, model, and normalized
+sampling settings are part of the context. Original UTF-8 text is passed to the
+Day 2 storage layer; its embedding revision, dimension checks, exact identity,
+threshold and ambiguity rejection remain in force.
+
+The index holds a versioned pointer to a Redis exact entry, not the answer or
+prompt text. Its namespace and context must agree with the request, and the Redis
+entry must contain the same context marker. Missing, stale, malformed or unbound
+pointers are misses, never alternate-context responses. max-age and Redis TTL
+still apply. Only successfully stored, complete, zero-fallback responses are
+indexed, with the same requested (capped) TTL.
+
+A semantic hit sets X-Gateway-Cache: HIT, X-Gateway-Cache-Match: semantic and
+X-Gateway-Cache-Similarity; exact hits identify themselves as exact. If the
+experimental hook is present, X-Gateway-Cache-Semantic reports HIT, MISS or SKIP
+and an optional reason; a miss can report a valid best score. Usage accounting
+uses the existing hit path: original token counts, zero new cost, cache_hit=true.
+Rate limit and budget checks stay ahead of both caches.
+
+Lookup and writes have cooperative timeouts with a ten-second cooldown after
+failure; cancellation propagates. The default runtime has no semantic backend;
+even SEMANTIC_CACHE_ENABLED=true does not select an unapproved model. The explicit
+test factory borrows a dedicated migrated pgvector pool supplied by the tests.
+No production migration, model download or vector dependency is performed at
+startup.
+
+If the hook is active, authenticated purge first removes exact Redis entries,
+then deletes gateway pointer records identified by their versioned type (not
+unrelated offline rows). The optional semantic_deleted count is returned; a
+second-stage failure returns 503 after exact deletion. Neither stage provides
+atomic invalidation during concurrent writes. Old pointers cannot serve a
+missing or unbound exact answer. The prototype has no background pointer cleanup
+scheduler; storage expiry and per-namespace capacity still apply.

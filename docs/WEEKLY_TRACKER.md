@@ -578,3 +578,67 @@ Combined integration and review verification: 2026-12-25.
 
 Next: Week 4 Day 3 — semantic-cache request lifecycle integration,
 subject to eligibility, correctness and model-selection requirements.
+
+### Week 4 Day 3 — Person A: Semantic cache integration
+
+Verification recorded on 2026-12-25.
+
+- [x] Integrated both Person A and Person B's Day 2 implementations.
+- [x] Created independent Day 3 semantic cache branch.
+- [x] Implemented semantic lookup after an eligible exact-cache miss.
+- [x] Integrated existing PostgreSQL + pgvector storage.
+- [x] Implemented versioned pointers to Redis exact-cache entries.
+- [x] Preserved exact-cache lookup precedence.
+- [x] Enforced per-key and request-context isolation.
+- [x] Preserved original prompt identity and generation parameters.
+- [x] Implemented no-semantic cache-control directive.
+- [x] Preserved no-store, no-cache, max-age and TTL behavior.
+- [x] Implemented semantic refresh without similarity search.
+- [x] Implemented semantic similarity and match headers.
+- [x] Verified stale and dangling pointer handling.
+- [x] Implemented semantic timeout and cooldown handling.
+- [x] Preserved authentication, rate limiting and budget checks.
+- [x] Preserved zero-cost cache-hit usage accounting.
+- [x] Prevented indexing of fallback-provider responses.
+- [x] Extended authenticated admin purge to semantic pointers
+      when the experimental backend is present.
+- [x] Verified unrelated semantic records remain unaffected by purge.
+- [x] Preserved existing exact-cache behavior.
+- [x] Kept production semantic reuse disabled.
+- [x] Verified startup does not select an unapproved embedding model.
+- [x] Python compilation, Pyflakes and dependency checks passed.
+- [x] Focused regression suite: 262 passed in 42.41 seconds.
+- [x] PostgreSQL 16 + pgvector 1.0.0 integration verified.
+- [x] Real gateway pointer adapter test passed.
+- [x] Combined semantic regression: 156 passed in 11.08 seconds.
+- [x] Real admin PostgreSQL integration passed.
+- [x] Full regression suite: 1,557 passed, 0 failed,
+      0 skipped in 147.10 seconds.
+- [x] Targeted acceptance suite: 9 passed in 2.68 seconds.
+- [x] Three existing dependency deprecation warnings documented.
+- [x] Docker image build and container health checks passed.
+- [x] Health, readiness and fake-only preflight passed.
+- [x] Live exact-cache regression: MISS, HIT, HIT.
+- [x] Exact-match response headers verified.
+- [x] Initial request cost: $0.0000217500.
+- [x] Both cache hits incurred zero additional cost.
+- [x] Live semantic reuse confirmed disabled.
+- [x] Temporary test API key revoked.
+- [x] README, contracts, decisions and configuration example updated.
+- [x] Latest main integrated at the time of validation.
+- [ ] PR opened for teammate review.
+- [ ] Teammate approval.
+- [ ] PR merged into main.
+
+Known limitations:
+
+- Semantic matching is verified using controlled embeddings
+  and real pgvector storage, not an approved production model.
+- Production semantic reuse remains disabled until the required
+  embedding precision threshold is satisfied.
+- Semantic pointer expiry may occur independently of Redis eviction.
+  Missing or stale references are treated as cache misses.
+- Purging Redis entries and PostgreSQL pointers is not an atomic
+  cross-storage operation during concurrent writes.
+- Background pointer cleanup scheduling, production model
+  initialization and threshold tuning remain future work.

@@ -317,8 +317,18 @@ async def purge_cache(request: Request):
     except Exception:
         logger.exception("admin_cache_purge_failed")
         raise AdminError(503, "cache_unavailable", "Could not reach the cache", "api_error")
-    logger.info("admin_cache_purged deleted=%d", deleted)
-    return {"deleted": deleted}
+    result = {"deleted": deleted}
+    semantic = getattr(request.app.state, "semantic", None)
+    if semantic is not None:
+        try:
+            result["semantic_deleted"] = await semantic.purge()
+        except Exception:
+            logger.exception("admin_semantic_purge_failed")
+            raise AdminError(503, "semantic_index_unavailable",
+                             "Exact cache purged; semantic pointer purge failed", "api_error")
+    logger.info("admin_cache_purged deleted=%d semantic_deleted=%s",
+                deleted, result.get("semantic_deleted"))
+    return result
 
 # ---------- wiring ----------
 def register_admin(app) -> None:

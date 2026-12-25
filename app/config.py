@@ -44,6 +44,12 @@ class Settings(BaseSettings):
     cache_timeout_seconds: float = 0.25  # per Redis call; a slow Redis is bypassed, never waited for
     cache_max_ttl_seconds: int = 86_400  # upper bound for a per-request ttl, and for the default
     cache_allow_opt_in: bool = True  # honour the opt-in directive
+
+    # Experimental semantic hook. No production model has been approved yet.
+    semantic_cache_enabled: bool = False
+    semantic_threshold: float = 0.95
+    semantic_max_chars: int = 2000
+    semantic_timeout_seconds: float = 0.25
     # Token counting. Provider-reported usage always wins; this encoding is only
     # used to estimate when a provider reports nothing. Empty disables tiktoken
     # (a character heuristic is used instead).
