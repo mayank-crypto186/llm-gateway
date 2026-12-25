@@ -460,7 +460,10 @@ Known limitations:
 
 ### Week 4 Day 2 — Person A: Per-request cache rules
 
-Verification recorded on 2026-12-24.
+Initial verification: 2026-12-24.
+Combined integration and review verification: 2026-12-25.
+
+#### Implementation
 
 - [x] Implemented X-Gateway-Cache-Control directive parsing.
 - [x] Implemented opt-in, no-cache, no-store, max-age and ttl.
@@ -469,16 +472,30 @@ Verification recorded on 2026-12-24.
 - [x] Added cache bypass reasons and TTL response headers.
 - [x] Implemented authenticated exact-cache purge endpoint.
 - [x] Preserved Day 1 fallback-provider storage restriction.
+- [x] Preserved per-key cache isolation.
 - [x] Preserved cache-hit accounting and request-check ordering.
+- [x] Preserved authentication, rate limiting and budget enforcement.
+- [x] Preserved streaming exclusions.
+
+#### Initial automated verification
+
 - [x] Focused regression suite: 254 passed in 40.13 seconds.
-- [x] Full regression suite: 1,418 passed, 0 failed,
+- [x] Initial full regression suite: 1,418 passed, 0 failed,
       0 skipped in 220.21 seconds.
+- [x] Pre-PR regression suite: 1,418 passed, 0 failed,
+      0 skipped in 224.19 seconds.
 - [x] Real PostgreSQL integration enabled.
 - [x] Compilation, Pyflakes and dependency checks passed.
+- [x] Git whitespace checks passed.
+- [x] Three existing dependency deprecation warnings documented.
+
+#### Live acceptance verification
+
 - [x] All nine live cache-rule scenarios passed.
+- [x] Missing temperature returned BYPASS with no_temperature.
 - [x] Explicit opt-in verified: MISS followed by HIT.
 - [x] no-cache returned REFRESH.
-- [x] no-store returned BYPASS.
+- [x] no-store returned BYPASS with no_store.
 - [x] max-age freshness rejection verified.
 - [x] Five-second TTL expiration verified.
 - [x] Maximum TTL clamped to 86400 seconds.
@@ -486,26 +503,78 @@ Verification recorded on 2026-12-24.
 - [x] Streaming responses carried no cache headers.
 - [x] Unauthorized purge returned HTTP 401.
 - [x] Authenticated purge removed two exact-cache entries.
-- [x] Other Redis entries remained unchanged: 87 before and after.
+- [x] Exact-cache entry count decreased from 2 to 0.
+- [x] Other Redis entry count remained unchanged at 87.
 - [x] Post-purge requests returned MISS followed by HIT.
 - [x] Fake-provider counter increased from 9 to 10.
 - [x] Cache-hit cost verified as $0.0000000000.
 - [x] Disabled-cache purge returned HTTP 409 cache_disabled.
 - [x] Both requests with caching disabled returned HTTP 200.
-- [x] Normal cost calculation remained active when caching was disabled.
+- [x] Normal cost calculation remained active with caching disabled.
 - [x] Original cache configuration restored.
 - [x] PostgreSQL and Redis readiness verified.
 - [x] Temporary test key revoked; zero active test keys.
-- [x] Three existing dependency deprecation warnings documented.
-- [x] README, contracts, decisions and configuration example updated.
-- [ ] Integrate latest main and rerun combined regression suite.
-- [ ] Complete final self-review.
-- [ ] Open PR and obtain teammate approval.
-- [ ] Merge into main.
 
-Known limitations:
-- No per-key purge or single-flight protection.
-- Streaming responses are not cached.
-- Semantic caching is outside this task.
-- Live verification used a fake provider, not real upstream
-  Gemini or Groq services.
+#### Peer-review corrections and combined integration
+
+- [x] Teammate reviewed the cache rules parser, freshness handling,
+      admin purge and request lifecycle integration.
+- [x] No blocking code-level issues reported.
+- [x] Documented SCAN-based purge as best-effort during
+      concurrent cache writes.
+- [x] Documented that entries created or recreated during purge
+      may remain after the operation completes.
+- [x] Updated README, contracts and architectural decisions.
+- [x] Integrated latest main, including Person B's PR #46
+      (54e8421), without merge conflicts.
+- [x] Preserved independent exact-cache and semantic-cache components.
+- [x] Started isolated disposable PostgreSQL + pgvector service.
+- [x] Semantic-cache migration executed successfully.
+- [x] Real gateway PostgreSQL Admin API integration test passed.
+- [x] Combined regression suite: 1,548 passed, 0 failed,
+      0 skipped in 257.19 seconds.
+- [x] All 130 semantic-cache tests included in combined validation.
+- [x] Compilation, Pyflakes, dependency and whitespace checks passed.
+- [x] Final self-review completed.
+
+#### Combined regression summary
+
+| Component | Test count |
+|---|---:|
+| Week 4 Day 1 baseline | 1,339 |
+| Person A Day 2 additions | 79 |
+| Person B Day 2 additions | 130 |
+| Combined total | 1,548 |
+| Failed | 0 |
+| Skipped | 0 |
+
+#### Known limitations
+
+- SCAN-based cache purge is best-effort during concurrent writes;
+  it does not provide atomic invalidation.
+- No per-key purge endpoint.
+- No single-flight protection for concurrent identical misses.
+- Streaming responses remain uncacheable.
+- Explicit opt-in may reuse non-deterministic responses.
+- Cache-specific Redis failure handling does not guarantee
+  complete gateway availability during Redis outages.
+- Semantic-cache storage is available as an isolated prototype.
+  Production semantic-cache reuse remains disabled.
+- Live acceptance testing used the fake provider, not real
+  upstream Gemini or Groq services.
+- Three existing dependency deprecation warnings remain.
+
+#### Final integration status
+
+- [x] Implementation completed.
+- [x] Automated and live acceptance testing completed.
+- [x] README, contracts, decisions and configuration example updated.
+- [x] Peer-review recommendations addressed.
+- [x] Latest main integrated.
+- [x] Combined regression verification completed.
+- [ ] Review corrections committed and pushed.
+- [ ] Final teammate approval.
+- [ ] PR merged into main.
+
+Next: Week 4 Day 3 — semantic-cache request lifecycle integration,
+subject to eligibility, correctness and model-selection requirements.

@@ -1054,6 +1054,14 @@ that independently dependent gateway components remain available.
 
 Unreadable cache entries are treated as misses.
 
+Cache purge is a best-effort operation when concurrent cache
+writes occur. Redis SCAN does not provide a consistent snapshot
+of the keyspace. Entries created or recreated during the purge
+may remain after it completes.
+
+The returned deleted count represents entries successfully
+removed, not a guarantee that the cache is empty. Quiesce
+cache writes before purging when complete invalidation is required.
 ### Limitations
 
 - No single-flight protection for concurrent identical misses.

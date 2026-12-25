@@ -425,6 +425,8 @@ Administrators can purge all exact-match cache entries:
 curl -X POST http://localhost:8000/admin/cache/purge \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+Purge is best-effort during concurrent cache writes. Entries
+created or recreated while scanning may remain after the operation.
 
 Only keys matching `cache:exact:*` are removed.
 

@@ -857,3 +857,6 @@ prolonging fallback routing through cached responses.
 - Cache-specific failure handling does not guarantee full
   gateway availability during Redis outages.
 - Semantic cache integration is outside this task.
+- SCAN-based purge is not an atomic invalidation operation.
+  Concurrent writes may create or recreate cache entries during
+  the purge.
