@@ -816,3 +816,47 @@ Reason: Caching a fallback response under the originally requested
 model could continue serving that response after the primary provider
 recovers. Restricting storage to responses with zero fallbacks avoids
 prolonging fallback routing through cached responses.
+
+## Week 4 Day 2 — Per-request exact-cache rules
+
+### Decisions
+
+| Decision | Rationale |
+|---|---|
+| Custom X-Gateway-Cache-Control header | Avoid unintended directives introduced by HTTP clients and proxies |
+| Strict validation of known directives | Prevent malformed freshness requirements from silently serving stale responses |
+| Ignore unknown directives | Maintain forward compatibility |
+| Strict max-age comparison | Ensure max-age=0 always rejects cached entries |
+| Refresh through no-cache | Allow eligible fresh answers to replace stale entries |
+| no-store precedence | Prevent both lookup and persistent storage |
+| Configurable explicit opt-in | Support clients that cannot specify low temperatures |
+| Maximum TTL cap | Prevent clients from retaining entries indefinitely |
+| Store TTL metadata | Report remaining lifetime without an additional Redis lookup |
+| Admin-only SCAN and UNLINK purge | Remove exact-cache entries without blocking Redis with KEYS or affecting other namespaces |
+| Preserve fallback storage restriction | Allow the primary provider to recover without serving cached fallback responses |
+
+### Verification
+
+- All nine live cache-rule scenarios passed.
+- Cache purge removed two exact-match entries while preserving
+  the other 87 Redis entries.
+- Two post-purge requests produced MISS and HIT with only one
+  additional fake-provider call.
+- Unauthorized purge returned HTTP 401.
+- Disabled-cache purge returned HTTP 409 cache_disabled.
+- Normal requests continued to work with caching disabled.
+- Default cache configuration was restored successfully.
+
+### Limitations
+
+- No per-key purge.
+- No single-flight protection.
+- Streaming responses remain uncacheable.
+- Explicit opt-in can reuse an answer from a non-deterministic
+  request; identical parameters do not guarantee identical generation.
+- Cache-specific failure handling does not guarantee full
+  gateway availability during Redis outages.
+- Semantic cache integration is outside this task.
+- SCAN-based purge is not an atomic invalidation operation.
+  Concurrent writes may create or recreate cache entries during
+  the purge.

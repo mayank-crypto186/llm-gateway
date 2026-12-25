@@ -1,9 +1,9 @@
 """Exact-match response cache (Redis).
 
-Non-streaming chat requests that send a low temperature are answered from Redis when an
-identical request was answered before. "Identical" is exact: the same client-visible
-model, messages, sampling parameters and cache scope, hashed with SHA-256. (Fuzzy matching
-is the semantic cache's job.)
+Non-streaming chat requests that send a low temperature (or that opt in with
+X-Gateway-Cache-Control: opt-in) are answered from Redis when an identical request was
+answered before. "Identical" is exact: the same client-visible model, messages, sampling
+parameters and cache scope, hashed with SHA-256. (Fuzzy matching is the semantic cache's job.)
 
 Rules that keep it safe:
 - only successful, complete answers (finish_reason "stop", non-empty) are stored
@@ -11,6 +11,8 @@ Rules that keep it safe:
 - the prompt is never stored, only its hash; the value holds the model's answer
 - Redis problems never fail or slow a request: every call has a short timeout, and after
   a failure the cache steps aside for a while instead of taxing each request
+- per-request rules (app/cache_rules.py) can only make the cache stricter or refresh it;
+  the one thing they can widen (opt-in) can be switched off by the operator
 """
 
 import asyncio
@@ -22,6 +24,7 @@ import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 
+from app.cache_rules import CacheRules
 from app.config import settings
 from app.pricing import format_usd
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
@@ -35,6 +38,8 @@ KEY_VERSION = 1  # included in the hash: bump it to invalidate every cached entr
 ENTRY_VERSION = 1  # the stored format: entries of another version read as a miss
 REDIS_STATE_ATTR = "redis"  # app.state attribute holding the shared Redis client; None -> own client
 WARNING_INTERVAL = 30.0  # seconds between repeated cache warnings
+PURGE_BATCH = 500
+PURGE_TIMEOUT = 30.0
 
 
 # ---------- the key ----------
@@ -79,15 +84,19 @@ def cache_key(req: ChatCompletionRequest, scope: str) -> str:
 
 
 # ---------- what may be cached ----------
-def ineligible_reason(req: ChatCompletionRequest, max_temperature: float) -> str | None:
+def ineligible_reason(
+    req: ChatCompletionRequest, max_temperature: float, opt_in: bool = False
+) -> str | None:
     """Why a request is not cached, or None if it is. Sampling at a higher temperature is
-    random, so repeating it should not return the same answer."""
+    random, so repeating it should not return the same answer, unless the client opted in.
+    Streaming and several choices are never cached, opted in or not."""
     if req.stream:
         return "streaming"
-    if req.temperature is None:
-        return "no_temperature"  # the provider's default sampling is random
-    if req.temperature > max_temperature:
-        return "temperature"
+    if not opt_in:
+        if req.temperature is None:
+            return "no_temperature"  # the provider's default sampling is random
+        if req.temperature > max_temperature:
+            return "temperature"
     if req.n != 1:
         return "n"
     return None
@@ -112,14 +121,21 @@ class CachedEntry:
     model: str
     usage_source: str  # "provider" or "estimated": how the original token counts were obtained
     age_seconds: int
+    ttl: int | None = None  # how long it was stored for (None for entries written before rules existed)
 
 
 def encode_entry(
-    response: ChatCompletionResponse, provider: str, model: str, usage_source: str, stored_at: float
+    response: ChatCompletionResponse,
+    provider: str,
+    model: str,
+    usage_source: str,
+    stored_at: float,
+    ttl: int | None = None,
 ) -> bytes:
     payload = {
         "v": ENTRY_VERSION,
         "stored_at": stored_at,
+        "ttl": ttl,
         "provider": provider,
         "model": model,
         "usage_source": usage_source,
@@ -134,6 +150,9 @@ def decode_entry(raw, key: str, now: float) -> CachedEntry | None:
         data = json.loads(raw)
         if data.get("v") != ENTRY_VERSION:
             return None
+        ttl = data.get("ttl")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
+            ttl = None
         return CachedEntry(
             key=key,
             response=ChatCompletionResponse.model_validate(data["response"]),
@@ -141,6 +160,7 @@ def decode_entry(raw, key: str, now: float) -> CachedEntry | None:
             model=str(data["model"]),
             usage_source=str(data["usage_source"]),
             age_seconds=max(0, int(now - float(data["stored_at"]))),
+            ttl=ttl,
         )
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -148,9 +168,10 @@ def decode_entry(raw, key: str, now: float) -> CachedEntry | None:
 
 @dataclass(frozen=True)
 class CacheLookup:
-    status: str  # HIT | MISS | BYPASS
-    key: str | None = None  # set on HIT and MISS: where to store the answer after a MISS
+    status: str  # HIT | MISS | REFRESH | BYPASS
+    key: str | None = None  # set on HIT, MISS and REFRESH: where to store the answer afterwards
     entry: CachedEntry | None = None
+    reason: str | None = None  # why a request was bypassed
 
 
 _FAILED = object()
@@ -162,15 +183,25 @@ class ExactCache:
         redis,
         *,
         ttl: int | None = None,
+        max_ttl: int | None = None,
         max_entry_bytes: int | None = None,
         timeout: float | None = None,
         scope: str | None = None,
         max_temperature: float | None = None,
+        allow_opt_in: bool | None = None,
         cooldown: float = 10.0,
         clock=time.time,
     ):
         self._redis = redis
-        self.ttl = settings.cache_ttl_seconds if ttl is None else ttl
+        self.max_ttl = max(1, settings.cache_max_ttl_seconds if max_ttl is None else max_ttl)
+        wanted_ttl = settings.cache_ttl_seconds if ttl is None else ttl
+        if wanted_ttl > self.max_ttl:
+            logger.warning(
+                "CACHE_TTL_SECONDS (%d) is above CACHE_MAX_TTL_SECONDS (%d); using the maximum",
+                wanted_ttl,
+                self.max_ttl,
+            )
+        self.ttl = max(1, min(wanted_ttl, self.max_ttl))
         self.max_entry_bytes = (
             settings.cache_max_entry_bytes if max_entry_bytes is None else max_entry_bytes
         )
@@ -179,11 +210,13 @@ class ExactCache:
         self.max_temperature = (
             settings.cache_max_temperature if max_temperature is None else max_temperature
         )
+        self.allow_opt_in = settings.cache_allow_opt_in if allow_opt_in is None else allow_opt_in
         self.cooldown = cooldown
         self._clock = clock
         self._unavailable_until = 0.0
         self._last_warning = float("-inf")
         self.hits = self.misses = self.bypasses = self.stores = self.skipped = self.errors = 0
+        self.refreshes = self.stale = self.purged = 0
 
     # --- internals ---
     def _available(self) -> bool:
@@ -212,28 +245,43 @@ class ExactCache:
         self._unavailable_until = 0.0
         return value
 
+    def _bypass(self, reason: str) -> CacheLookup:
+        self.bypasses += 1
+        logger.debug("cache_bypass reason=%s", reason)
+        return CacheLookup("BYPASS", reason=reason)
+
     # --- public API ---
-    async def lookup(self, req: ChatCompletionRequest, key_id: str) -> CacheLookup:
-        reason = ineligible_reason(req, self.max_temperature)
+    def effective_ttl(self, rules: CacheRules | None = None) -> int:
+        """How long an answer stored for this request is kept: the request's ttl if it
+        sent one, otherwise the default, never more than the maximum."""
+        wanted = rules.ttl if rules is not None and rules.ttl is not None else self.ttl
+        return max(1, min(wanted, self.max_ttl))
+
+    async def lookup(
+        self, req: ChatCompletionRequest, key_id: str, rules: CacheRules | None = None
+    ) -> CacheLookup:
+        rules = rules or CacheRules()
+        if rules.no_store:
+            return self._bypass("no_store")
+        reason = ineligible_reason(req, self.max_temperature, rules.opt_in and self.allow_opt_in)
+        if reason in ("no_temperature", "temperature") and rules.opt_in and not self.allow_opt_in:
+            reason = "opt_in_disabled"
         if reason is not None:
-            self.bypasses += 1
-            logger.debug("cache_bypass reason=%s", reason)
-            return CacheLookup("BYPASS")
+            return self._bypass(reason)
         scope = f"key:{key_id}" if self.scope == "key" else "global"
         try:
             key = cache_key(req, scope)
         except (ValueError, TypeError):
-            self.bypasses += 1
-            logger.debug("cache_bypass reason=unhashable")
-            return CacheLookup("BYPASS")
+            return self._bypass("unhashable")
         if not self._available():
-            self.bypasses += 1
-            return CacheLookup("BYPASS")
+            return self._bypass("unavailable")
+        if rules.no_cache:
+            self.refreshes += 1
+            return CacheLookup("REFRESH", key)  # no read: the new answer replaces the entry
 
         raw = await self._guarded(self._redis.get(KEY_PREFIX + key), "get")
         if raw is _FAILED:
-            self.bypasses += 1
-            return CacheLookup("BYPASS")
+            return self._bypass("unavailable")
         if raw is None:
             self.misses += 1
             return CacheLookup("MISS", key)
@@ -242,6 +290,10 @@ class ExactCache:
             self._warn("cache_entry_unreadable key=%s; treating it as a miss", key[:12])
             self.misses += 1
             return CacheLookup("MISS", key)  # the new answer overwrites the unreadable one
+        if rules.max_age is not None and entry.age_seconds >= rules.max_age:
+            self.stale += 1
+            self.misses += 1
+            return CacheLookup("MISS", key)  # too old for this client: the fresh answer replaces it
         self.hits += 1
         return CacheLookup("HIT", key, entry)
 
@@ -252,36 +304,93 @@ class ExactCache:
         provider: str,
         model: str,
         usage_source: str,
+        ttl: int | None = None,
     ) -> bool:
-        """Store an answer after a MISS. Never raises. False if it was not stored."""
+        """Store an answer after a MISS or REFRESH. Never raises. False if it was not stored."""
         if not storable(response):
             self.skipped += 1
             return False
         if not self._available():
             return False
-        value = encode_entry(response, provider, model, usage_source, self._clock())
+        keep_for = max(1, min(int(ttl), self.max_ttl)) if ttl is not None else self.ttl
+        value = encode_entry(response, provider, model, usage_source, self._clock(), keep_for)
         if len(value) > self.max_entry_bytes:
             self.skipped += 1
             logger.debug("cache_skip reason=too_large bytes=%d", len(value))
             return False
-        result = await self._guarded(self._redis.set(KEY_PREFIX + key, value, ex=self.ttl), "set")
+        result = await self._guarded(
+            self._redis.set(KEY_PREFIX + key, value, ex=keep_for), "set"
+        )
         if result is _FAILED:
             return False
         self.stores += 1
         return True
+
+    async def purge(self) -> int:
+        """Delete every cached answer (only cache:exact:* keys: the rate limiter's and the
+        breaker's keys live in the same Redis and are never touched). An admin operation,
+        so Redis errors are raised to the caller. Uses SCAN and batched UNLINK, never KEYS."""
+        deleted = await asyncio.wait_for(self._purge(), PURGE_TIMEOUT)
+        self.purged += deleted
+        return deleted
+
+    async def _purge(self) -> int:
+        deleted = 0
+        batch: list = []
+        async for name in self._redis.scan_iter(match=KEY_PREFIX + "*", count=PURGE_BATCH):
+            batch.append(name)
+            if len(batch) >= PURGE_BATCH:
+                deleted += await self._remove(batch)
+                batch = []
+        if batch:
+            deleted += await self._remove(batch)
+        return deleted
+
+    async def _remove(self, names: list) -> int:
+        remove = getattr(self._redis, "unlink", None) or self._redis.delete
+        return int(await remove(*names))
 
     def stats(self) -> dict:
         return {
             "hits": self.hits,
             "misses": self.misses,
             "bypasses": self.bypasses,
+            "refreshes": self.refreshes,
+            "stale": self.stale,
             "stores": self.stores,
             "skipped": self.skipped,
             "errors": self.errors,
+            "purged": self.purged,
         }
 
 
-# ---------- serving a hit ----------
+# ---------- helpers used by the endpoint ----------
+def apply_cache_headers(response, lookup: CacheLookup) -> None:
+    response.headers["X-Gateway-Cache"] = lookup.status
+    if lookup.status == "BYPASS" and lookup.reason:
+        response.headers["X-Gateway-Cache-Reason"] = lookup.reason
+
+
+async def store_after_miss(
+    cache,
+    lookup: CacheLookup | None,
+    rules: CacheRules | None,
+    response,
+    result: ChatCompletionResponse,
+    provider: str,
+    model: str,
+    usage_source: str,
+) -> bool:
+    """After a MISS or REFRESH: store the answer, and tell the client how long it is kept."""
+    if cache is None or lookup is None or lookup.key is None:
+        return False
+    ttl = cache.effective_ttl(rules)
+    stored = await cache.store(lookup.key, result, provider, model, usage_source, ttl=ttl)
+    if stored:
+        response.headers["X-Gateway-Cache-Ttl"] = str(ttl)
+    return stored
+
+
 def serve_cache_hit(request, response, ctx, entry: CachedEntry) -> ChatCompletionResponse:
     """Build the response for a cache hit, set its headers, and write its usage record."""
     now = time.time()
@@ -300,6 +409,8 @@ def serve_cache_hit(request, response, ctx, entry: CachedEntry) -> ChatCompletio
     response.headers["X-Gateway-Usage-Source"] = entry.usage_source
     response.headers["X-Gateway-Cost-USD"] = format_usd(Decimal(0))  # nothing was spent
     response.headers["Age"] = str(entry.age_seconds)
+    if entry.ttl is not None:
+        response.headers["X-Gateway-Cache-Ttl"] = str(max(0, entry.ttl - entry.age_seconds))
     submit(
         request.app.state,
         ctx,
@@ -344,12 +455,15 @@ async def start_cache(app) -> None:
             logger.exception("response cache disabled: could not create a Redis client")
             return
         app.state.cache_owned_client = client
-    app.state.cache = ExactCache(client)
+    cache = ExactCache(client)
+    app.state.cache = cache
     logger.info(
-        "response cache enabled ttl=%ds scope=%s max_temperature=%s",
-        settings.cache_ttl_seconds,
-        settings.cache_scope,
-        settings.cache_max_temperature,
+        "response cache enabled ttl=%ds max_ttl=%ds scope=%s max_temperature=%s opt_in=%s",
+        cache.ttl,
+        cache.max_ttl,
+        cache.scope,
+        cache.max_temperature,
+        cache.allow_opt_in,
     )
 
 
@@ -362,6 +476,7 @@ async def stop_cache(app) -> None:
         logger.info("response cache stopped %s", cache.stats())
     if owned is not None:
         try:
-            await getattr(owned, "aclose", None)() if hasattr(owned, "aclose") else await owned.close()
+            close = getattr(owned, "aclose", None) or owned.close
+            await close()
         except Exception:
             logger.exception("closing the cache's Redis client failed")
