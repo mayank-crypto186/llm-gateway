@@ -303,13 +303,15 @@ def mine(
     if type(limit) is not int or limit < 0:
         raise ValueError("limit must be a non-negative integer")
 
-    prompts = list(
-        dict.fromkeys(
-            p.strip()
-            for p in prompts
-            if isinstance(p, str) and p.strip()
-        )
-    )
+    # Embed the first spelling once per normalized identity. Each i < j
+    # then represents exactly one unordered pair of distinct identities.
+    display = {}
+    for prompt in prompts:
+        if isinstance(prompt, str) and prompt.strip():
+            display.setdefault(norm(prompt), prompt.strip())
+    prompts = list(display.values())
+    identities = list(display)
+    known = {frozenset(map(norm, pair)) for pair in known}
 
     if len(prompts) < 2 or limit == 0:
         return []
@@ -323,9 +325,7 @@ def mine(
         for j in range(i + 1, len(prompts)):
             similarity = float(sims[i, j])
 
-            key = frozenset(
-                [norm(prompts[i]), norm(prompts[j])]
-            )
+            key = frozenset((identities[i], identities[j]))
 
             if (
                 low <= similarity <= high

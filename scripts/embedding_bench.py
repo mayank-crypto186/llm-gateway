@@ -24,7 +24,30 @@ import time
 
 import numpy as np
 
-from scripts.dataset_tools import load as load_pairs, valid_label
+from scripts.dataset_tools import load as load_pairs, norm, validate
+
+
+HELD_OUT = Path(__file__).resolve().parents[1] / "data" / "test.jsonl"
+
+
+def _unit_interval(name, value):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not 0 <= value <= 1 or not math.isfinite(value)):
+        raise ValueError(f"{name} must be finite and between 0 and 1")
+
+
+def _validate_dataset(pairs):
+    if not pairs:
+        raise ValueError("empty dataset")
+    errors, _ = validate(pairs)
+    if errors:
+        raise ValueError(errors[0])
+    if {pair["label"] for pair in pairs} != {0, 1}:
+        raise ValueError("evaluation requires both classes")
+
+
+def _prompts(pairs):
+    return {norm(pair[field]) for pair in pairs for field in ("a", "b")}
 
 
 def pair_scores(embedder, pairs: list[dict]) -> np.ndarray:
@@ -40,7 +63,7 @@ def _metrics(predicted, labels, threshold):
     fn = int(np.sum(~predicted & (labels == 1)))
     tn = int(np.sum(~predicted & (labels == 0)))
 
-    precision = tp / (tp + fp) if (tp + fp) else 1.0
+    precision = tp / (tp + fp) if (tp + fp) else None
     recall = tp / (tp + fn) if (tp + fn) else 0.0
     fpr = fp / (fp + tn) if (fp + tn) else 0.0
 
@@ -59,20 +82,36 @@ def _metrics(predicted, labels, threshold):
 def sweep(scores, labels, thresholds=None) -> list[dict]:
     """Calculate metrics for each candidate threshold."""
     scores = np.asarray(scores, dtype=np.float64)
-    labels = np.asarray(labels)
+    # Preserve mixed input types until validation (e.g. [False, 1]).
+    labels = np.asarray(labels, dtype=object)
+    if scores.ndim != 1 or labels.ndim != 1:
+        raise ValueError("scores and labels must be one-dimensional")
+    if not scores.size or not labels.size:
+        raise ValueError("scores and labels must be non-empty")
+    if scores.size != labels.size:
+        raise ValueError("scores and labels must have equal lengths")
+    if not np.isfinite(scores).all():
+        raise ValueError("scores must be finite")
+    if any(isinstance(v, bool) or not isinstance(v, (int, np.integer))
+           for v in labels) or set(labels) != {0, 1}:
+        raise ValueError("labels must contain both integer classes 0 and 1 only")
+    labels = labels.astype(np.int8)
 
-    thresholds = (
-        np.round(np.arange(0.50, 1.0001, 0.01), 2)
-        if thresholds is None else thresholds
-    )
+    if thresholds is None:
+        thresholds = np.round(np.arange(0.50, 1.0001, 0.01), 2)
+    else:
+        thresholds = list(thresholds)
+        if not thresholds:
+            raise ValueError("thresholds must be non-empty")
 
     rows = []
 
     for threshold in thresholds:
+        _unit_interval("threshold", threshold)
         predicted = scores >= threshold
         row = _metrics(predicted, labels, threshold)
 
-        precision = row["precision"]
+        precision = row["precision"] or 0.0
         recall = row["recall"]
 
         row["f1"] = (
@@ -87,9 +126,10 @@ def sweep(scores, labels, thresholds=None) -> list[dict]:
 
 def recommend(rows: list[dict], min_precision: float = 0.98) -> dict | None:
     """Choose the highest-recall threshold meeting minimum precision."""
+    _unit_interval("min_precision", min_precision)
     valid = [
         row for row in rows
-        if row["precision"] >= min_precision and row["recall"] > 0
+        if row["precision"] is not None and row["precision"] >= min_precision and row["recall"] > 0
     ]
 
     if not valid:
@@ -100,6 +140,7 @@ def recommend(rows: list[dict], min_precision: float = 0.98) -> dict | None:
 
 def category_breakdown(pairs: list[dict], scores, threshold: float) -> dict:
     """Calculate errors per category at a fixed threshold."""
+    _unit_interval("threshold", threshold)
     predictions = np.asarray(scores, dtype=np.float64) >= threshold
     return _breakdown(pairs, predictions)
 
@@ -158,11 +199,17 @@ def evaluate(
 ) -> dict:
     from app.embeddings import create_embedder
 
-    if any(not valid_label(pair.get("label")) for pair in pairs):
-        raise ValueError("label must be integer 0 or 1")
-
-    if threshold is not None and not math.isfinite(threshold):
-        raise ValueError("threshold must be finite")
+    _unit_interval("min_precision", min_precision)
+    if type(runs) is not int or runs < 1:
+        raise ValueError("runs must be a positive integer")
+    _validate_dataset(pairs)
+    if threshold is not None:
+        _unit_interval("threshold", threshold)
+    else:
+        held_out = load_pairs(HELD_OUT)
+        _validate_dataset(held_out)
+        if not _prompts(pairs).isdisjoint(_prompts(held_out)):
+            raise ValueError("held-out prompt overlap requires --threshold")
 
     start = time.perf_counter()
     embedder = create_embedder(spec)
@@ -294,12 +341,15 @@ def print_threshold_report(results: list[dict], pairs_path: str) -> None:
         if metrics is None:
             continue
 
+        precision = metrics["precision"]
+        precision_text = "undefined (no matches)" if precision is None else f"{precision:.1%}"
+
         print(
             f"\n{result['model']} at threshold "
             f"{result['threshold_used']} on {pairs_path}: "
             f"TP {metrics['tp']}, FP {metrics['fp']}, "
             f"TN {metrics['tn']}, FN {metrics['fn']}, "
-            f"precision {metrics['precision']:.1%}, "
+            f"precision {precision_text}, "
             f"recall {metrics['recall']:.1%}, "
             f"false positives {metrics['fp']} of "
             f"{metrics['fp'] + metrics['tn']} different-meaning "
@@ -351,22 +401,13 @@ def main():
     if args.runs < 1:
         parser.error("--runs must be at least 1")
 
-    if (
-        not math.isfinite(args.min_precision)
-        or not 0.0 <= args.min_precision <= 1.0
-    ):
-        parser.error("--min-precision must be between 0 and 1")
-
     if args.held_out and args.threshold is None:
         parser.error("--held-out requires --threshold")
 
-    if (
-        Path(args.pairs).resolve().name.lower() == "test.jsonl"
-        and args.threshold is None
-    ):
-        parser.error("held-out test.jsonl requires --threshold")
-
-    pairs = load_pairs(args.pairs)
+    try:
+        pairs = load_pairs(args.pairs)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     results = []
 
@@ -381,6 +422,8 @@ def main():
                     args.threshold,
                 )
             )
+        except ValueError as exc:
+            parser.error(str(exc))
         except ImportError as exc:
             print(
                 f"skipping {spec}: {exc} "

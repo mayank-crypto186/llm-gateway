@@ -152,3 +152,17 @@ def test_transitive_prompt_group_is_indivisible():
     dev, test = split(chain)
     assert sorted([len(dev), len(test)]) == [0, 3]
     assert validate(chain + chain[:1])[0] == ["line 4: duplicate of line 1"]
+
+
+def test_mining_deduplicates_normalized_candidates_and_known_pairs():
+    prompts = ["First  prompt", "first prompt", "FIRST  PROMPT", "second", "Second", "third"]
+    known = {frozenset([" SECOND ", "First   Prompt"])}
+    rows = mine(prompts, HashingEmbedder(), known, 0, 1, 10)
+    assert sorted((r["a"], r["b"]) for r in rows) == [
+        ("First  prompt", "third"), ("second", "third"),
+    ]
+    assert mine(prompts, HashingEmbedder(), known, 0, 1, 1) == rows[:1]
+
+
+def test_mining_rejects_normalized_self_pairs_before_embedding():
+    assert mine(["Foo bar", "FOO   BAR", " foo bar "], None, set(), 0, 1, 5) == []
