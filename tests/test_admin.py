@@ -434,3 +434,17 @@ async def test_purge_reports_a_redis_failure_without_leaking_details(client, sto
     assert resp.status_code == 503
     assert resp.json()["error"]["code"] == "cache_unavailable"
     assert "secret-host" not in resp.text
+
+@pytest.mark.asyncio
+async def test_purge_also_clears_semantic_pointers(client, store, cache_redis, monkeypatch):
+    from app.semantic import SemanticHook
+    from tests.helpers.semantic_stub import SemanticStub
+
+    backend = SemanticStub()
+    backend.rows["pointer"] = None
+    monkeypatch.setattr(gateway_app.state, "semantic", SemanticHook(backend), raising=False)
+    resp = await client.post("/admin/cache/purge", headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.json() == {"deleted": 3, "semantic_deleted": 1}
+    assert not backend.rows
+    assert list(cache_redis.data) == ["cb:gemini"]
