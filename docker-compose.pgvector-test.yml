@@ -1,0 +1,19 @@
+name: gateway-w4d2-disposable
+services:
+  vector-test:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: semantic_test
+      POSTGRES_DB: semantic_cache_disposable
+      POSTGRES_PASSWORD: ${SEMANTIC_CACHE_TEST_PASSWORD:?Set a dedicated disposable database password}
+    ports:
+      - "127.0.0.1:55482:5432"
+    volumes:
+      - vector-test-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  vector-test-data:
