@@ -42,7 +42,8 @@ class Settings(BaseSettings):
     cache_scope: Literal["key", "global"] = "key"  # per key (private) or shared by all keys
     cache_max_entry_bytes: int = 262_144
     cache_timeout_seconds: float = 0.25  # per Redis call; a slow Redis is bypassed, never waited for
-
+    cache_max_ttl_seconds: int = 86_400  # upper bound for a per-request ttl, and for the default
+    cache_allow_opt_in: bool = True  # honour the opt-in directive
     # Token counting. Provider-reported usage always wins; this encoding is only
     # used to estimate when a provider reports nothing. Empty disables tiktoken
     # (a character heuristic is used instead).

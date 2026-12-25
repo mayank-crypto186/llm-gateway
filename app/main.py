@@ -34,7 +34,8 @@ from app.schemas import ChatCompletionRequest, ChatCompletionResponse
 from app.streaming import stream_response
 from app.admin import register_admin, setup_admin
 from app.tokens import apply_usage, start_encoder_loading
-from app.cache import serve_cache_hit, start_cache, stop_cache
+from app.cache import apply_cache_headers, serve_cache_hit, start_cache, stop_cache, store_after_miss
+from app.cache_rules import CacheControlError, parse_cache_control
 from app.usage_log import (
     UsageContext,
     build_record,
@@ -285,9 +286,15 @@ async def chat_completions(
             )
 
     cache = getattr(request.app.state, "cache", None)
-    lookup = await cache.lookup(req, ctx.key_id) if cache is not None else None
-    if lookup is not None:
-        response.headers["X-Gateway-Cache"] = lookup.status
+    rules = None
+    lookup = None
+    if cache is not None:
+        try:
+            rules = parse_cache_control(request.headers.get("x-gateway-cache-control"))
+        except CacheControlError as exc:
+            raise ProviderError(400, "invalid_cache_control", str(exc), False) from exc
+        lookup = await cache.lookup(req, ctx.key_id, rules)
+        apply_cache_headers(response, lookup)
         if lookup.entry is not None:
             return serve_cache_hit(request, response, ctx, lookup.entry)
 
@@ -369,6 +376,9 @@ async def chat_completions(
             )
 
     if lookup is not None and lookup.key is not None and fallbacks == 0:
-        await cache.store(lookup.key, result, target.provider, target.model, usage.source)
+        await store_after_miss(
+            cache, lookup, rules, response, result,
+            target.provider, target.model, usage.source
+        )
 
     return result
