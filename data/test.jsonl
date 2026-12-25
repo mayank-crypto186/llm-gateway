@@ -1,0 +1,44 @@
+{"a": "Convert 100 Fahrenheit to Celsius", "b": "What is 100 degrees Fahrenheit in Celsius?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Convert 100 Fahrenheit to Celsius", "b": "Convert 100 Celsius to Fahrenheit", "label": 0, "note": "hard negative: reversed direction", "category": "opposite"}
+{"a": "Convert 5 km to miles", "b": "How many miles is 5 kilometers?", "label": 1, "category": "abbreviation_format"}
+{"a": "Convert 5 km to miles", "b": "Convert 50 km to miles", "label": 0, "category": "number_change"}
+{"a": "Explain how photosynthesis works", "b": "Can you describe the process of photosynthesis?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "Explain how photosynthesis works", "b": "Explain how cellular respiration works", "label": 0, "note": "hard negative: related topic", "category": "entity_swap"}
+{"a": "Explain Kubernetes to a five year old", "b": "Explain Kubernetes to a senior engineer", "label": 0, "category": "format_constraint"}
+{"a": "What is the capital of France?", "b": "Which city is the capital of France?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "What is the capital of France?", "b": "What is the capital of Spain?", "label": 0, "note": "hard negative: different entity", "category": "entity_swap"}
+{"a": "What is the capital of France?", "b": "How do I bake bread?", "label": 0, "note": "easy negative: unrelated", "category": "unrelated"}
+{"a": "What is the time complexity of binary search?", "b": "How fast is binary search in Big O terms?", "label": 1, "category": "rephrase"}
+{"a": "What is the time complexity of binary search?", "b": "What is the time complexity of linear search?", "label": 0, "category": "entity_swap"}
+{"a": "What is the time complexity of binary search?", "b": "How do I bake sourdough bread?", "label": 0, "category": "unrelated"}
+{"a": "What is machine learning?", "b": "How do I get a job in machine learning?", "label": 0, "category": "intent_change"}
+{"a": "How do I improve my typing speed?", "b": "Ways to type faster", "label": 1, "category": "rephrase"}
+{"a": "How do I improve my typing speed?", "b": "How do I improve my coding speed?", "label": 0, "category": "scope_change"}
+{"a": "How do I reset my password?", "b": "I forgot my password, how can I reset it?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "How do I reset my password?", "b": "How do I reset my router?", "label": 0, "note": "hard negative: one word changes the meaning", "category": "entity_swap"}
+{"a": "How do I reset my pasword?", "b": "How do I reset my password?", "label": 1, "category": "typo"}
+{"a": "How do I set up a Python virtual environment?", "b": "How do I set up a Node.js project?", "label": 0, "category": "platform_language"}
+{"a": "How many bytes are in a kilobyte?", "b": "How many bytes make up one kilobyte?", "label": 1, "category": "abbreviation_format"}
+{"a": "How many bytes are in a kilobyte?", "b": "How many bytes are in a megabyte?", "label": 0, "category": "number_change"}
+{"a": "How many days are in a leap year?", "b": "How long is a leap year in days?", "label": 1, "note": "paraphrase", "category": "rephrase"}
+{"a": "How many days are in a leap year?", "b": "How many days are in a normal year?", "label": 0, "note": "hard negative: different answer (366 vs 365)", "category": "number_change"}
+{"a": "When did World War 2 end?", "b": "In what year did the Second World War end?", "label": 1, "category": "word_order"}
+{"a": "Is it going to rain tomorrow?", "b": "Is it going to rain next week?", "label": 0, "category": "time"}
+{"a": "How do I calculate the average of a list in Python?", "b": "Python: how to compute the mean of a list", "label": 1, "category": "rephrase"}
+{"a": "Write a SQL query to find duplicate emails in a users table", "b": "SQL query that finds duplicate email addresses in the users table", "label": 1, "category": "rephrase"}
+{"a": "What is the difference between SQL and NoSQL databases?", "b": "SQL vs NoSQL: what's the difference?", "label": 1, "category": "abbreviation_format"}
+{"a": "How do I make a pie chart in Excel?", "b": "Steps to create a pie chart in Excel", "label": 1, "category": "rephrase"}
+{"a": "Summarize the plot of The Great Gatsby", "b": "What is The Great Gatsby about?", "label": 1, "category": "rephrase"}
+{"a": "Summarize the plot of The Great Gatsby", "b": "Summarize the plot of Moby Dick", "label": 0, "category": "entity_swap"}
+{"a": "What does API stand for?", "b": "What is the full form of API?", "label": 1, "category": "rephrase"}
+{"a": "What does API stand for?", "b": "What does SDK stand for?", "label": 0, "category": "entity_swap"}
+{"a": "What is 25 times 4?", "b": "What is 25 times 40?", "label": 0, "category": "number_change"}
+{"a": "whats a good way to learn python fast", "b": "What is an effective way to learn Python quickly?", "label": 1, "category": "casual_formal"}
+{"a": "What is the boiling point of water in Fahrenheit?", "b": "At what temperature in degrees F does water boil?", "label": 1, "category": "abbreviation_format"}
+{"a": "What is the boiling point of water in Fahrenheit?", "b": "What is the boiling point of ethanol in Fahrenheit?", "label": 0, "category": "entity_swap"}
+{"a": "What is the weather in Delhi tomorrow?", "b": "What is the weather in Delhi today?", "label": 0, "category": "time"}
+{"a": "What should I name my dog?", "b": "What should I name my cat?", "label": 0, "category": "scope_change"}
+{"a": "How do I undo my last git commit?", "b": "What's the way to revert the most recent git commit?", "label": 1, "category": "rephrase"}
+{"a": "What does git rebase do?", "b": "When should I use git rebase instead of merge?", "label": 0, "category": "intent_change"}
+{"a": "Write a 100-word summary of the French Revolution", "b": "Write a 500-word summary of the French Revolution", "label": 0, "category": "number_change"}
+{"a": "Write a function that checks if a number is even", "b": "Write a function that checks if a number is odd", "label": 0, "category": "opposite"}
