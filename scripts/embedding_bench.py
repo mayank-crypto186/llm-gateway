@@ -28,6 +28,7 @@ from scripts.dataset_tools import load as load_pairs, norm, validate
 
 
 HELD_OUT = Path(__file__).resolve().parents[1] / "data" / "test.jsonl"
+COSINE_TOLERANCE = 1e-6  # Allow small rounding errors in normalized dot products.
 
 
 def _unit_interval(name, value):
@@ -57,6 +58,30 @@ def pair_scores(embedder, pairs: list[dict]) -> np.ndarray:
     return np.sum(a * b, axis=1)
 
 
+def _validate_scores(scores, expected_count: int) -> np.ndarray:
+    """Return one finite real cosine per pair, clipping only roundoff at ±1."""
+    # Preserve mixed Python inputs so True cannot be promoted to 1.0.
+    values = np.asarray(scores, dtype=object)
+    if values.ndim != 1:
+        raise ValueError("scores must be one-dimensional")
+    if not values.size:
+        raise ValueError("scores must be non-empty")
+    if values.size != expected_count:
+        raise ValueError("scores and input pairs must have equal lengths")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating))
+           for v in values):
+        raise ValueError("scores must be real numeric values")
+    try:
+        values = values.astype(np.float64)
+    except OverflowError as exc:
+        raise ValueError("scores must be within [-1, 1]") from exc
+    if not np.isfinite(values).all():
+        raise ValueError("scores must be finite")
+    if np.any(np.abs(values) > 1 + COSINE_TOLERANCE):
+        raise ValueError("cosine scores must be within [-1, 1] (tolerance 1e-6)")
+    return np.clip(values, -1.0, 1.0)
+
+
 def _metrics(predicted, labels, threshold):
     tp = int(np.sum(predicted & (labels == 1)))
     fp = int(np.sum(predicted & (labels == 0)))
@@ -81,17 +106,13 @@ def _metrics(predicted, labels, threshold):
 
 def sweep(scores, labels, thresholds=None) -> list[dict]:
     """Calculate metrics for each candidate threshold."""
-    scores = np.asarray(scores, dtype=np.float64)
     # Preserve mixed input types until validation (e.g. [False, 1]).
     labels = np.asarray(labels, dtype=object)
-    if scores.ndim != 1 or labels.ndim != 1:
-        raise ValueError("scores and labels must be one-dimensional")
-    if not scores.size or not labels.size:
-        raise ValueError("scores and labels must be non-empty")
-    if scores.size != labels.size:
-        raise ValueError("scores and labels must have equal lengths")
-    if not np.isfinite(scores).all():
-        raise ValueError("scores must be finite")
+    if labels.ndim != 1:
+        raise ValueError("labels must be one-dimensional")
+    if not labels.size:
+        raise ValueError("labels must be non-empty")
+    scores = _validate_scores(scores, labels.size)
     if any(isinstance(v, bool) or not isinstance(v, (int, np.integer))
            for v in labels) or set(labels) != {0, 1}:
         raise ValueError("labels must contain both integer classes 0 and 1 only")
@@ -141,7 +162,7 @@ def recommend(rows: list[dict], min_precision: float = 0.98) -> dict | None:
 def category_breakdown(pairs: list[dict], scores, threshold: float) -> dict:
     """Calculate errors per category at a fixed threshold."""
     _unit_interval("threshold", threshold)
-    predictions = np.asarray(scores, dtype=np.float64) >= threshold
+    predictions = _validate_scores(scores, len(pairs)) >= threshold
     return _breakdown(pairs, predictions)
 
 
@@ -218,7 +239,7 @@ def evaluate(
     labels = np.array([pair["label"] for pair in pairs])
 
     # Use float64 to avoid threshold rounding from float32 scores.
-    scores = np.asarray(pair_scores(embedder, pairs), dtype=np.float64)
+    scores = _validate_scores(pair_scores(embedder, pairs), len(pairs))
 
     texts = sorted({
         text

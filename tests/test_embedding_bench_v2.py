@@ -218,3 +218,53 @@ def test_sweep_checks_every_threshold(bad):
 def test_sweep_rejects_empty_thresholds():
     with pytest.raises(ValueError, match="^thresholds must be non-empty$"):
         bench.sweep([0.3, 0.8], [0, 1], thresholds=[])
+
+
+@pytest.fixture
+def score_pairs():
+    return [{"a": "alpha", "b": "beta", "label": 0},
+            {"a": "gamma", "b": "delta", "label": 1}]
+
+
+@pytest.mark.parametrize("threshold", [None, 0.85], ids=["development", "fixed"])
+@pytest.mark.parametrize("scores, message", [
+    ([np.nan, 0.9], "finite"),
+    ([np.inf, 0.9], "finite"),
+    ([-np.inf, 0.9], "finite"),
+    (np.array([[0.8], [0.9]]), "one-dimensional"),
+    ([], "non-empty"),
+    ([0.8], "equal lengths"),
+    ([0.8, 0.9, 1], "equal lengths"),
+    ([0.8, 1.0000011], "within"),
+    ([-1.0000011, 0.9], "within"),
+    (["0.8", 0.9], "numeric"),
+    ([True, 0.9], "numeric"),
+    ([0.8, 1j], "numeric"),
+])
+def test_invalid_scores_rejected_before_evaluation(monkeypatch, score_pairs, scores, message, threshold):
+    monkeypatch.setattr(bench, "pair_scores", lambda *_: scores)
+    monkeypatch.setattr(bench, "sweep", lambda *_: pytest.fail("invalid scores reached sweep"))
+    with pytest.raises(ValueError, match=message):
+        evaluate("hashing", score_pairs, 0.98, runs=1, threshold=threshold)
+
+
+@pytest.mark.parametrize("scores", [[[0.8], [0.9]], [0.8], [np.nan, 0.9], [0.8, 1.01]])
+def test_public_metrics_reject_invalid_cosines(score_pairs, scores):
+    with pytest.raises(ValueError):
+        bench.sweep(scores, [0, 1])
+    with pytest.raises(ValueError):
+        category_breakdown(score_pairs, scores, 0.85)
+
+
+@pytest.mark.parametrize("threshold", [None, 1.0], ids=["development", "fixed"])
+@pytest.mark.parametrize("error", [0.0, 0.9e-6, 1e-6])
+def test_cosine_limits_and_roundoff(monkeypatch, score_pairs, threshold, error):
+    monkeypatch.setattr(bench, "pair_scores", lambda *_: [-1 - error, 1 + error])
+    result = evaluate("hashing", score_pairs, 0.98, runs=1, threshold=threshold)
+    if threshold is None:
+        assert result["recommended"]["threshold"] == 1.0
+        assert result["mean_different_score"] == -1.0
+        assert result["mean_paraphrase_score"] == 1.0
+    metrics = result["at_threshold"]
+    assert metrics["tp"] == metrics["tn"] == 1
+    assert sum(metrics[k] for k in ("tp", "fp", "tn", "fn")) == len(score_pairs)
