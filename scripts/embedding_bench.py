@@ -217,6 +217,7 @@ def evaluate(
     min_precision: float,
     runs: int,
     threshold: float | None = None,
+    factory=None,
 ) -> dict:
     from app.embeddings import create_embedder
 
@@ -233,7 +234,7 @@ def evaluate(
             raise ValueError("held-out prompt overlap requires --threshold")
 
     start = time.perf_counter()
-    embedder = create_embedder(spec)
+    embedder = (factory or create_embedder)(spec)
     load_seconds = time.perf_counter() - start
 
     labels = np.array([pair["label"] for pair in pairs])
@@ -241,22 +242,23 @@ def evaluate(
     # Use float64 to avoid threshold rounding from float32 scores.
     scores = _validate_scores(pair_scores(embedder, pairs), len(pairs))
 
-    texts = sorted({
-        text
-        for pair in pairs
-        for text in (pair["a"], pair["b"])
-    })
-
     common = {
         "model": spec,
         "dim": embedder.dim,
         "load_s": round(load_seconds, 2),
-        "speed": time_embedder(embedder, texts, runs),
     }
 
     # Fixed-threshold mode must never inspect alternative thresholds.
     if threshold is not None:
         predicted = scores >= threshold
+        false_positives, misses = [], []
+        for pair, score, match in zip(pairs, scores, predicted, strict=True):
+            if match != pair["label"]:
+                errors = false_positives if match else misses
+                errors.append({
+                    "a": pair["a"], "b": pair["b"], "score": float(score),
+                    "category": pair.get("category") or "unknown",
+                })
 
         return {
             **common,
@@ -264,9 +266,13 @@ def evaluate(
             "threshold_used": threshold,
             "at_threshold": _metrics(predicted, labels, threshold),
             "by_category": _breakdown(pairs, predicted),
+            "false_positive_pairs": false_positives,
+            "missed_pairs": misses,
         }
 
     # Development-only threshold selection.
+    texts = sorted({p[field] for p in pairs for field in ("a", "b")})
+    common["speed"] = time_embedder(embedder, texts, runs)
     rows = sweep(scores, labels)
     positive_scores = scores[labels == 1]
     negative_scores = scores[labels == 0]
