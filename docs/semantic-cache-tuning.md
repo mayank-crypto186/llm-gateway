@@ -119,6 +119,19 @@ python -m scripts.semantic_tuning data/test.jsonl --model hashing \
   --held-out --threshold 0.95
 ```
 
+The `--held-out` flag additionally verifies the complete labelled pair set
+against the canonical `data/test.jsonl` before embedding or reporting.
+The normalized fingerprint is independent of filenames, pair ordering,
+prompt-side ordering, whitespace and case; it includes labels and categories.
+DEV inputs, renamed DEV copies, changed labels, missing pairs, duplicate
+input pairs, and inputs that would exclude overlong held-out prompts are
+rejected. CSV replay also requires matching canonical identity and fixed
+evaluation provenance. A missing or invalid canonical dataset fails closed.
+A verified report contains the normalized holdout fingerprint. Ordinary
+fixed-threshold diagnostics on DEV are allowed but do not receive that
+held-out verification marker. This verifies content identity, not the
+independence of the evaluation process or authenticity of the scores.
+
 The example uses the baseline, not a model approved for production. Fixed
 mode outputs a single threshold with no threshold recommendation or alternate
 threshold sweep. Its scores are marked fixed and are rejected for tuning

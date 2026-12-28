@@ -136,6 +136,28 @@ def guard_development(pairs, *, held_out=None):
         raise DataError("held-out prompt overlap: use one fixed --threshold or --check")
 
 
+
+def normalized_pair_fingerprint(pairs):
+    """Identify labelled pairs independently of path, JSON formatting and order."""
+    rows = []
+    for p in pairs:
+        a, b = sorted((identity(p.a), identity(p.b)))
+        rows.append((a, b, p.same, p.category))
+    packed = json.dumps(sorted(rows), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(packed.encode("utf-8")).hexdigest()
+
+
+def guard_held_out(pairs):
+    """Require the complete canonical labelled holdout, not merely a fixed threshold."""
+    canonical, duplicates = load_pairs(HELD_OUT)
+    if duplicates:
+        raise DataError("canonical held-out dataset contains duplicate pairs")
+    expected = normalized_pair_fingerprint(canonical)
+    if normalized_pair_fingerprint(pairs) != expected:
+        raise DataError("--held-out requires the complete canonical data/test.jsonl dataset")
+    return expected
+
+
 def valid_similarity(value):
     if isinstance(value, bool):
         raise DataError("similarity must be numeric")
@@ -327,8 +349,17 @@ def load_scores(path):
 
 
 def make_report(scored, meta, *, fixed=None, current=.95, margin=.02, floor=.90,
-                confidence=.95, max_fp_rate=.01, hard_level=.80, min_hard=10, thresholds=GRID):
-    require_classes([s.pair for s in scored])
+                confidence=.95, max_fp_rate=.01, hard_level=.80, min_hard=10,
+                thresholds=GRID, held_out=False):
+    pairs = [s.pair for s in scored]
+    require_classes(pairs)
+    held_out_fingerprint = None
+    if held_out:
+        if fixed is None:
+            raise DataError("--held-out requires --threshold or --check")
+        held_out_fingerprint = guard_held_out(pairs)
+        if meta["source_mode"] != "fixed":
+            raise DataError("held-out scores must originate from fixed-threshold evaluation")
     if fixed is None:
         guard_development([s.pair for s in scored])
         if meta["source_mode"] != "development":
@@ -346,6 +377,9 @@ def make_report(scored, meta, *, fixed=None, current=.95, margin=.02, floor=.90,
                   metrics=metrics(scored, chosen, confidence),
                   thresholds=[metrics(scored, t, confidence) for t in grid],
                   categories=categories, recommendation=rec)
+    if held_out_fingerprint is not None:
+        report["held_out_verified"] = True
+        report["held_out_normalized_fingerprint"] = held_out_fingerprint
     if fixed is None:
         report["closest_wrong"] = [
             dict(a=s.pair.a, b=s.pair.b, category=s.pair.category, similarity=s.similarity)
@@ -373,6 +407,9 @@ def render_markdown(report):
         "| Threshold | TP / positive | FP / negative | Precision | Recall | Recall lower | FPR upper |",
         "|---:|---:|---:|---:|---:|---:|---:|",
     ]
+    if report.get("held_out_verified"):
+        lines.insert(3, "- Held-out identity: verified against canonical data/test.jsonl "
+                        f"({report['held_out_normalized_fingerprint']}).")
     for m in report["thresholds"]:
         lines.append(f"| {m['threshold']:.4f} | {m['tp']}/{m['positives']} | {m['fp']}/{m['negatives']} | "
                      f"{rate(m['precision'])} | {rate(m['recall'])} | {rate(m['recall_lower'])} | {rate(m['fpr_upper'])} |")
@@ -417,7 +454,8 @@ def parse_args(argv):
     fixed = p.add_mutually_exclusive_group()
     fixed.add_argument("--threshold", type=float)
     fixed.add_argument("--check", type=float)
-    p.add_argument("--held-out", action="store_true")
+    p.add_argument("--held-out", action="store_true",
+                   help="require the complete canonical labelled test dataset and a fixed threshold")
     p.add_argument("--scores-out")
     p.add_argument("--markdown")
     p.add_argument("--json")
@@ -466,10 +504,16 @@ async def run(args):
             pairs = [Pair(*args.pair, True)]
         else:
             pairs, duplicates = load_pairs(args.pairs)
-            if fixed is None:
+            if args.held_out:
+                if duplicates:
+                    raise DataError("held-out input contains duplicate pairs")
+                guard_held_out(pairs)
+            elif fixed is None:
                 guard_development(pairs)
         eligible = [p for p in pairs if max(len(p.a),len(p.b)) <= args.max_chars]
         skipped = len(pairs)-len(eligible)
+        if args.held_out and skipped:
+            raise DataError("held-out evaluation cannot exclude overlong pairs")
         if args.pair and not eligible:
             raise DataError("pair exceeds max-chars")
         if not args.pair:
@@ -490,7 +534,7 @@ async def run(args):
                     fingerprint=fingerprint(eligible))
     report = make_report(scored, meta, fixed=fixed, current=current, margin=args.margin, floor=args.floor,
                          confidence=args.confidence, max_fp_rate=args.max_fp_rate, hard_level=args.hard_level,
-                         min_hard=args.min_hard, thresholds=args.thresholds)
+                         min_hard=args.min_hard, thresholds=args.thresholds, held_out=args.held_out)
     report.update(skipped_too_long=None if args.scores_in else skipped,
                   duplicates_dropped=None if args.scores_in else duplicates,
                   scores_replay=bool(args.scores_in))
