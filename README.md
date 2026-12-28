@@ -382,6 +382,17 @@ Clients can explicitly opt in to caching through the
 Cache entries are private to each API key by default and
 expire after 3600 seconds.
 
+### Offline semantic threshold evaluation
+
+The threshold tuning tool evaluates labelled prompt pairs using
+the same embedding and vector normalization interfaces as the
+experimental semantic cache.
+
+It reports precision, recall, false-positive rates, one-sided
+Wilson confidence bounds and evidence-based threshold candidates.
+
+Run the deterministic hashing baseline:
+
 ### Per-request cache rules
 
 | Directive | Behaviour |
@@ -478,6 +489,31 @@ the `no-semantic` cache-control directive. Exact hits report
 `X-Gateway-Cache-Match: exact`; a controlled semantic hit reports `semantic`
 and its similarity. Both use the existing zero-cost hit accounting.
 See [the contracts](docs/contracts.md) for limitations and test-only setup.
+
+#### Week 4 Day 4 evaluation
+
+The hashing baseline evaluated 121 development pairs:
+50 same-meaning and 71 different-meaning pairs.
+
+| Threshold | Precision | Recall | False matches |
+|-----------|-----------|--------|---------------|
+| 0.80 | 50.00% | 4.00% | 2 |
+| 0.85 | Undefined | 0.00% | 0 |
+| 0.95 | Undefined | 0.00% | 0 |
+
+The evaluation returned `weak_evidence` and retained 0.95
+as the review threshold without modifying gateway configuration.
+
+At 0.95, no matches were predicted. The upper one-sided
+95% Wilson false-positive bound was 3.67%.
+
+No production embedding model or threshold was approved.
+The held-out dataset was not used for threshold selection.
+
+See [threshold tuning documentation](docs/semantic-cache-tuning.md)
+and [evaluation results](docs/evaluation/week4-day4/w4d4-hashing-dev.md).
+
+Production semantic-cache reuse remains disabled.
 
 ## Configuration
 

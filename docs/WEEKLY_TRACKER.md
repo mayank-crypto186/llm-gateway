@@ -642,3 +642,52 @@ Known limitations:
   cross-storage operation during concurrent writes.
 - Background pointer cleanup scheduling, production model
   initialization and threshold tuning remain future work.
+
+### Week 4 Day 4 — Person A: Semantic cache threshold tuning
+
+Verification recorded on 2026-12-28.
+
+- [x] Integrated both Week 4 Day 3 implementations.
+- [x] Implemented offline threshold tuning CLI.
+- [x] Added JSONL, JSON and CSV dataset support.
+- [x] Added duplicate and contradictory pair validation.
+- [x] Reused existing embedding and vector normalization interfaces.
+- [x] Implemented cosine similarity threshold evaluation.
+- [x] Added precision, recall and false-positive metrics.
+- [x] Added one-sided Wilson confidence bounds.
+- [x] Implemented evidence-based threshold recommendations.
+- [x] Added minimum sample and hard-negative safeguards.
+- [x] Added held-out dataset leakage protection.
+- [x] Added fixed-threshold verification.
+- [x] Added CSV score replay.
+- [x] Generated Markdown, JSON and CSV evaluation reports.
+- [x] Focused suite: 17 passed, 0 failed, 0 skipped.
+- [x] Evaluated 121 development pairs using the hashing baseline.
+- [x] Evaluated 50 positive and 71 negative pairs.
+- [x] No duplicate or overlong pairs excluded.
+- [x] Verified reproducibility of CSV replay.
+- [x] Verified three cosine comparisons against real pgvector
+      with absolute tolerance of 1e-6.
+- [x] Full regression: 1,702 passed, 0 failed,
+      0 skipped in 155.18 seconds.
+- [x] PostgreSQL and pgvector integration tests passed.
+- [x] Compilation, Pyflakes and dependency checks passed.
+- [x] Three existing dependency deprecation warnings documented.
+- [x] Production semantic-cache reuse remains disabled.
+- [x] Preserve evaluation artifacts and complete documentation.
+- [x] Final self-review and staged changes verification.
+- [ ] PR opened and teammate approval obtained.
+- [ ] PR merged into main.
+
+#### Evaluation findings
+
+- Hashing baseline returned `weak_evidence`.
+- Review threshold retained at 0.95.
+- At 0.80: precision 50%, recall 4%, two false matches.
+- At 0.95: zero predicted matches and undefined precision.
+- At 0.95: upper 95% Wilson false-positive bound of 3.67%.
+- Insufficient positive, negative and score-hard negative samples.
+- No production embedding model or threshold approved.
+- Held-out test dataset excluded from threshold selection.
+- Live gateway similarity-header verification remains deferred
+  until production semantic integration is approved.
