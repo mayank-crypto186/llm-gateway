@@ -338,18 +338,73 @@ def test_exact_final_dev_gate(monkeypatch, separable, positive, negative, target
     monkeypatch.setattr(tune, "evaluate", track)
     monkeypatch.setattr(bench, "pair_scores", scores)
     outcome = run(["m"], dev, test, factory_for({"m": (table, 0)}), min_precision=target)
-    assert outcome["winner"]["recommended"]["threshold"] == 0.8
+    assert outcome["dev_results"][0]["recommended"]["threshold"] == 0.8
     assert calls[:2] == [("dev", None), ("dev", 0.81)]
     report = render_report(outcome)
     if reason:
         assert len(calls) == 2
+        assert outcome["winner"] is None
         assert outcome["test"] is None and not outcome["passed"]
         assert reason in report and "TEST was not evaluated" in report
         assert "SEMANTIC_CACHE_" not in report
     else:
         assert calls[2:] == [("test", 0.81)]
+        assert outcome["winner"]["recommended"]["threshold"] == 0.8
         assert outcome["passed"] and outcome["final_dev"]["recall"] == 1 / 30
         assert "SEMANTIC_CACHE_THRESHOLD=0.81" in report
+
+
+@pytest.mark.parametrize("leader, runner, selected, test_passes", [
+    (0.805, 0.917, "runner", True),
+    (0.807, 0.917, "leader", True),
+    (0.805, 0.915, None, False),
+    (0.807, 0.917, "leader", False),
+])
+def test_ranked_dev_fallback(monkeypatch, separable, leader, runner, selected, test_passes):
+    dev, test, table = separable
+    calls = []
+    original = tune.evaluate
+
+    def track(model, pairs, *args, **kwargs):
+        calls.append((model, "DEV" if pairs is dev else "TEST", kwargs.get("threshold")))
+        return original(model, pairs, *args, **kwargs)
+
+    def scores(embedder, pairs):
+        if pairs is test:
+            assert embedder.name == selected
+            return [0.99] * 15 + [0.1 if test_passes else 0.99] * 20
+        # The leader has 30/30 initial recall; the runner has 29/30.
+        positives = [leader] * 30 if embedder.name == "leader" else [runner] * 29 + [0.1]
+        return positives + [0.4] * 40
+
+    monkeypatch.setattr(tune, "evaluate", track)
+    monkeypatch.setattr(bench, "pair_scores", scores)
+    models = ["runner", "leader"]
+    result = run(models, dev, test, factory_for({m: (table, 0) for m in models}), margin=0.006)
+    expected = [("runner", "DEV", None), ("leader", "DEV", None), ("leader", "DEV", 0.806)]
+    if selected != "leader":
+        expected.append(("runner", "DEV", 0.916))
+    if selected:
+        expected.append((selected, "TEST", 0.806 if selected == "leader" else 0.916))
+        assert result["winner"]["model"] == selected
+    else:
+        assert result["winner"] is result["test"] is result["threshold"] is None
+        assert [r["model"] for r in result["rejected"]] == ["leader", "runner"]
+        assert "No model qualified" in render_report(result)
+    assert calls == expected
+    assert result["passed"] is test_passes
+    assert ("SEMANTIC_CACHE_" in render_report(result)) is test_passes
+
+
+def test_candidate_order_preserves_small_recall_differences_and_breaks_ties_by_p95():
+    def candidate(recall, latency):
+        return {"recommended": {"recall": recall}, "speed": {"p95_ms": latency}}
+
+    fast = candidate(0.8001, 1)
+    leader = candidate(0.8002, 40)
+    tied = candidate(0.8002, 50)
+    slow = candidate(1, 51)
+    assert tune._ranked_candidates([fast, tied, slow, leader], 50) == [leader, tied, fast]
 
 
 def test_canonical_and_renamed_reformatted_test(tmp_path):

@@ -1,7 +1,7 @@
 """Pick the embedding model and similarity threshold for the semantic cache, then check the choice on held-out data.
 
     python -m scripts.tune_threshold --models fastembed:BAAI/bge-small-en-v1.5 fastembed:sentence-transformers/all-MiniLM-L6-v2 \
-        --dev data/dev.jsonl --test data/test.jsonl --out docs/semantic_cache_tuning.md
+        --dev data/dev.jsonl --test data/test.jsonl --out semantic-cache-run.md
 
 Select on DEV only. A margin above the remaining headroom is capped at 1.0.
 A passing TEST point estimate does not authorize production reuse.
@@ -39,14 +39,27 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return max(0.0, centre - half), min(1.0, centre + half)
 
 
-def choose_model(results: list[dict], max_p95_ms: float) -> dict | None:
-    """Best dev recall among models that reached the precision target and are fast enough; ties go to the faster one."""
+def _ranked_candidates(results: list[dict], max_p95_ms: float) -> list[dict]:
     ok = [r for r in results if r["recommended"]
           and r["recommended"]["recall"] > 0
           and 0 <= r["speed"]["p95_ms"] <= max_p95_ms]
-    if not ok:
-        return None
-    return max(ok, key=lambda r: (r["recommended"]["recall"], -r["speed"]["p95_ms"]))
+    return sorted(ok, key=lambda r: (-r["recommended"]["recall"], r["speed"]["p95_ms"]))
+
+
+def choose_model(results: list[dict], max_p95_ms: float) -> dict | None:
+    """Return the initial DEV leader before margin qualification."""
+    return next(iter(_ranked_candidates(results, max_p95_ms)), None)
+
+
+def _dev_failure(metrics, min_precision):
+    reasons = []
+    if metrics["precision"] is None:
+        reasons.append("undefined precision (no predicted matches)")
+    elif metrics["precision"] < min_precision:
+        reasons.append("precision below target")
+    if metrics["recall"] <= 0:
+        reasons.append("zero recall")
+    return "; ".join(reasons)
 
 
 def first_zero_fp_threshold(sweep_rows: list[dict]) -> float | None:
@@ -78,35 +91,30 @@ def run_tuning(models, dev_pairs, test_pairs, min_precision=0.98, max_p95_ms=50.
         except ImportError as exc:
             skipped.append(f"{spec}: {exc}")
 
-    winner = choose_model(dev_results, max_p95_ms)
     outcome = {
-        "dev_results": dev_results, "skipped": skipped, "winner": winner,
+        "dev_results": dev_results, "skipped": skipped, "winner": None, "rejected": [],
         "threshold": None, "test": None, "passed": False,
         "min_precision": min_precision, "max_p95_ms": max_p95_ms, "margin": margin,
         "dev_size": len(dev_pairs), "test_size": len(test_pairs),
     }
-    if winner is None:
+    for candidate in _ranked_candidates(dev_results, max_p95_ms):
+        # Apply the margin to this candidate's own threshold, without grid rounding.
+        adjusted = Fraction(str(candidate["recommended"]["threshold"])) + Fraction(str(margin))
+        threshold = min(1.0, float(adjusted))
+        final_dev = evaluate(candidate["model"], dev_pairs, min_precision, runs,
+                             threshold=threshold, factory=factory)["at_threshold"]
+        reason = _dev_failure(final_dev, min_precision)
+        if reason:
+            outcome["rejected"].append({"model": candidate["model"], "threshold": threshold,
+                                        "final_dev": final_dev, "reason": reason})
+            continue
+        outcome.update(winner=candidate, threshold=threshold, capped=adjusted > 1, final_dev=final_dev)
+        break
+    else:
         return outcome
 
-    # Preserve off-grid margins without rounding back onto the DEV sweep.
-    adjusted = Fraction(str(winner["recommended"]["threshold"])) + Fraction(str(margin))
-    threshold = min(1.0, float(adjusted))
-    final_dev = evaluate(winner["model"], dev_pairs, min_precision, runs,
-                         threshold=threshold, factory=factory)["at_threshold"]
-    outcome.update(threshold=threshold, capped=adjusted > 1, final_dev=final_dev)
-    # A higher threshold can discard true positives while retaining false ones.
-    reasons = []
-    if final_dev["precision"] is None:
-        reasons.append("undefined precision (no predicted matches)")
-    elif final_dev["precision"] < min_precision:
-        reasons.append("precision below target")
-    if final_dev["recall"] <= 0:
-        reasons.append("zero recall")
-    if reasons:
-        outcome["dev_failure"] = "; ".join(reasons)
-        return outcome
-
-    test = evaluate(winner["model"], test_pairs, min_precision, runs,
+    # TEST is outside the selection loop. Its result cannot trigger fallback.
+    test = evaluate(candidate["model"], test_pairs, min_precision, runs,
                     threshold=threshold, factory=factory)
     m = test["at_threshold"]
     outcome.update(
@@ -145,6 +153,9 @@ def render_report(o):
         )
     for skipped in o["skipped"]:
         lines.append(f"\nSkipped {skipped}")
+    for rejected in o["rejected"]:
+        lines.append(f"\nFinal DEV validation failed for {rejected['model']} at "
+                     f"{rejected['threshold']}: {rejected['reason']}.")
 
     lines += ["", "For example, even with 0 false positives among 24 negative examples, the upper 95% Wilson "
               "bound is still approximately 14%. A small sample cannot establish production safety."]
@@ -160,10 +171,6 @@ def render_report(o):
               f"{winner['model']} at {threshold} (DEV threshold {winner['recommended']['threshold']}"
               f" plus margin{', capped at 1.0' if o['capped'] else ''}).", "",
               f"Final DEV precision {pct(dev['precision'])}, recall {pct(dev['recall'])}."]
-    if "dev_failure" in o:
-        lines += ["", f"Final DEV validation failed: {o['dev_failure']}. "
-                  "TEST was not evaluated. Semantic cache reuse must remain disabled."]
-        return "\n".join(lines) + "\n"
 
     test = o["test"]
     m = test["at_threshold"]

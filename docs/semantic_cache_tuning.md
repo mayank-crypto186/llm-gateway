@@ -8,11 +8,20 @@ From the repository root with the optional embedding dependencies installed, use
 python -m scripts.tune_threshold --models fastembed:BAAI/bge-small-en-v1.5 fastembed:sentence-transformers/all-MiniLM-L6-v2 --dev data/dev.jsonl --test data/test.jsonl --out "$env:TEMP/semantic-cache-run.md"
 ```
 
-Select on 121 DEV pairs. Require precision >= 98% and p95 <= 50 ms by default. Rank qualifying models by unrounded recall, breaking ties by lower p95. Add 0.01 to the chosen threshold and cap it at 1.0.
+## Selection and fallback on DEV
 
-Recheck the winner on DEV at that exact adjusted threshold. Raising the threshold can remove true positives while retaining false positives, or eliminate all matches. Undefined precision, precision below target or zero recall stops the run without trying another model, scoring TEST or emitting settings. Invalid scores also stop evaluation.
+1. For each model, use the 121 DEV pairs to find the highest positive recall at or above the precision target (default 98%). If thresholds tie on recall, prefer the higher threshold.
+2. Exclude models without a qualifying threshold or with DEV p95 above the budget (default 50 ms). Rank the rest by unrounded DEV recall, breaking ties by lower p95.
+3. In rank order, calculate `min(1.0, candidate_threshold + margin)` for each candidate. The default margin is 0.01. Recheck DEV at that exact value without rounding to the sweep grid.
+4. A higher threshold can remove true positives while retaining false positives, or eliminate all matches. If precision is undefined or below target, or recall is zero, record the reason and try the next candidate. Invalid scores stop evaluation.
 
-Only after this check does the tuner score TEST once, without sweeping thresholds or timing TEST prompts. A failed TEST produces no settings. Even a passing point estimate on this small [historically overlapping split](WEEK4_DAY3_DATASET_EVALUATION.md) cannot establish production safety. Settings are offline candidates only. Keep production semantic reuse disabled.
+Stop at the first candidate that passes. If none qualifies, the report lists the rejections, TEST remains unscored, no settings are emitted and the CLI exits with code 1.
+
+## One held-out evaluation
+
+Score TEST once for the selected model at its final threshold, without sweeping thresholds or timing TEST prompts. A failed TEST produces no settings and never triggers fallback. Choosing another model based on TEST would turn the holdout into selection data and bias the reported performance.
+
+The recorded DEV results below fall short of 98% precision for both models. Even a passing point estimate on this small [historically overlapping split](WEEK4_DAY3_DATASET_EVALUATION.md) cannot establish production safety. Settings are offline candidates only. Keep production semantic reuse disabled.
 
 ## Canonical TEST identity
 
@@ -28,9 +37,16 @@ python -c "from scripts.tune_threshold import dataset_fingerprint, load_pairs; p
 
 Update `CANONICAL_TEST_SHA256` alongside the reviewed dataset change, rerun the tuning and dataset tests, and review both changes together. Never derive the expected digest from a caller's `--test` path.
 
-## Previously recorded benchmark
+## Pending coordination with Person A on PR #51
 
-## 1. Models compared on DEV
+PR #50 currently reads JSONL only. CSV score replay and the additional input formats from PR #51 have not been integrated. The proposed consolidation keeps `scripts/tune_threshold.py` as the single selection and reporting CLI and `scripts/embedding_bench.py` as the shared scoring and metrics implementation.
+
+1. Adapt the JSON/CSV readers and score import/export from PR #51's `scripts/semantic_tuning.py` into shared I/O helpers. Route all formats through the existing label, duplicate, overlap and pinned TEST checks. Do not derive the trusted digest from the input file.
+2. Bind each score file to the model, revision, dimension, normalization, split, source mode and dataset fingerprint. Reject missing or mixed provenance, duplicate or missing rows and invalid cosines. Record DEV p95 and timing context separately. Without compatible timing evidence, require fresh DEV timing before selecting a model.
+3. Replay validated DEV scores through the same ranking, margin checks and multi-model fallback. Restrict TEST replay to reproducing an already fixed model and threshold with matching provenance and the pinned TEST fingerprint. Never feed TEST scores into selection.
+4. Port the relevant `tests/test_semantic_tuning.py` cases into the shared test suite and verify live/replay parity. Consolidate `docs/semantic-cache-tuning.md` into this guide and update README links before retiring the competing CLI.
+
+## Previously recorded DEV benchmark
 
 Max precision covers DEV thresholds with positive recall. A dash means no qualifying threshold.
 
