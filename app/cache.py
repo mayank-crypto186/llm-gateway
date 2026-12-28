@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -122,6 +123,7 @@ class CachedEntry:
     usage_source: str  # "provider" or "estimated": how the original token counts were obtained
     age_seconds: int
     ttl: int | None = None  # how long it was stored for (None for entries written before rules existed)
+    semantic_context: str | None = None
 
 
 def encode_entry(
@@ -131,6 +133,7 @@ def encode_entry(
     usage_source: str,
     stored_at: float,
     ttl: int | None = None,
+    semantic_context: str | None = None,
 ) -> bytes:
     payload = {
         "v": ENTRY_VERSION,
@@ -141,6 +144,8 @@ def encode_entry(
         "usage_source": usage_source,
         "response": response.model_dump(mode="json"),
     }
+    if semantic_context is not None:
+        payload["semantic_context"] = semantic_context
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
@@ -161,6 +166,7 @@ def decode_entry(raw, key: str, now: float) -> CachedEntry | None:
             usage_source=str(data["usage_source"]),
             age_seconds=max(0, int(now - float(data["stored_at"]))),
             ttl=ttl,
+            semantic_context=data.get("semantic_context"),
         )
     except (ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -297,6 +303,24 @@ class ExactCache:
         self.hits += 1
         return CacheLookup("HIT", key, entry)
 
+    async def fetch(
+        self, key: str, context: str, rules: CacheRules
+    ) -> CachedEntry | None:
+        """Resolve a semantic pointer only to an entry bound to the same context."""
+        if (self.scope != "key" or rules.no_store or rules.no_cache or rules.no_semantic
+                or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key)
+                or not self._available()):
+            return None
+        raw = await self._guarded(self._redis.get(KEY_PREFIX + key), "get")
+        if raw is _FAILED or raw is None:
+            return None
+        entry = decode_entry(raw, key, self._clock())
+        if (entry is None or entry.semantic_context != context or not storable(entry.response)
+                or (entry.ttl is not None and entry.age_seconds >= entry.ttl)
+                or (rules.max_age is not None and entry.age_seconds >= rules.max_age)):
+            return None
+        return entry
+
     async def store(
         self,
         key: str,
@@ -305,6 +329,8 @@ class ExactCache:
         model: str,
         usage_source: str,
         ttl: int | None = None,
+        *,
+        semantic_context: str | None = None,
     ) -> bool:
         """Store an answer after a MISS or REFRESH. Never raises. False if it was not stored."""
         if not storable(response):
@@ -313,7 +339,7 @@ class ExactCache:
         if not self._available():
             return False
         keep_for = max(1, min(int(ttl), self.max_ttl)) if ttl is not None else self.ttl
-        value = encode_entry(response, provider, model, usage_source, self._clock(), keep_for)
+        value = encode_entry(response, provider, model, usage_source, self._clock(), keep_for, semantic_context)
         if len(value) > self.max_entry_bytes:
             self.skipped += 1
             logger.debug("cache_skip reason=too_large bytes=%d", len(value))
@@ -380,18 +406,22 @@ async def store_after_miss(
     provider: str,
     model: str,
     usage_source: str,
+    *,
+    semantic_context: str | None = None,
 ) -> bool:
     """After a MISS or REFRESH: store the answer, and tell the client how long it is kept."""
     if cache is None or lookup is None or lookup.key is None:
         return False
     ttl = cache.effective_ttl(rules)
-    stored = await cache.store(lookup.key, result, provider, model, usage_source, ttl=ttl)
+    stored = await cache.store(lookup.key, result, provider, model, usage_source, ttl=ttl,
+                               semantic_context=semantic_context)
     if stored:
         response.headers["X-Gateway-Cache-Ttl"] = str(ttl)
     return stored
 
 
-def serve_cache_hit(request, response, ctx, entry: CachedEntry) -> ChatCompletionResponse:
+def serve_cache_hit(request, response, ctx, entry: CachedEntry, *,
+                    match: str = "exact", similarity: float | None = None) -> ChatCompletionResponse:
     """Build the response for a cache hit, set its headers, and write its usage record."""
     now = time.time()
     hit = entry.response.model_copy(
@@ -408,6 +438,10 @@ def serve_cache_hit(request, response, ctx, entry: CachedEntry) -> ChatCompletio
     response.headers["X-Gateway-Fallbacks"] = "0"
     response.headers["X-Gateway-Usage-Source"] = entry.usage_source
     response.headers["X-Gateway-Cost-USD"] = format_usd(Decimal(0))  # nothing was spent
+    response.headers["X-Gateway-Cache"] = "HIT"
+    response.headers["X-Gateway-Cache-Match"] = match
+    if similarity is not None:
+        response.headers["X-Gateway-Cache-Similarity"] = f"{similarity:.6f}"
     response.headers["Age"] = str(entry.age_seconds)
     if entry.ttl is not None:
         response.headers["X-Gateway-Cache-Ttl"] = str(max(0, entry.ttl - entry.age_seconds))

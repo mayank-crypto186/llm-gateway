@@ -860,3 +860,18 @@ prolonging fallback routing through cached responses.
 - SCAN-based purge is not an atomic invalidation operation.
   Concurrent writes may create or recreate cache entries during
   the purge.
+
+
+## Week 4 Day 3 — Experimental semantic cache integration
+
+- Reuse the reviewed pgvector lookup, including ambiguity detection and numerical
+  validation, rather than introducing a different nearest-neighbour policy.
+- Keep only versioned pointers in pgvector, bind the referenced Redis entries
+  to the same context, and restrict matching to per-key UUIDs and a plain-text
+  final user message.
+- Preserve exact cache precedence, freshness rules, usage accounting and the
+  no-fallback storage restriction.
+- Keep normal startup disabled until a model passes evaluation. Test adapters
+  use explicit controlled embeddings and a disposable database. Model selection,
+  production lifecycle, cleanup scheduling and operational validation remain
+  follow-up work.

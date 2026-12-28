@@ -2097,3 +2097,63 @@ async def test_unknown_directives_are_ignored(client):
     resp = await client.post(CHAT, json=cacheable(), headers={CC: "some-future-directive=1"})
     assert resp.status_code == 200
     assert resp.headers["x-gateway-cache"] == "MISS"
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_semantic_hit_uses_existing_accounting_and_exact_has_priority(client, monkeypatch):
+    from uuid import uuid4
+    from app.semantic import SemanticHook
+    from tests.helpers.semantic_stub import SemanticStub
+
+    use_cache()
+    backend = SemanticStub()
+    monkeypatch.setattr(app.state, "semantic", SemanticHook(backend), raising=False)
+    key = str(uuid4())
+    app.dependency_overrides[require_api_key] = lambda: types.SimpleNamespace(id=key)
+    route = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("Shared answer"))
+    )
+    a = cacheable("first question")
+    b = cacheable("same question")
+    first = await client.post(CHAT, json=a)
+    same = await client.post(CHAT, json=a)
+    paraphrase = await client.post(CHAT, json=b)
+    assert first.status_code == same.status_code == paraphrase.status_code == 200
+    assert first.headers["x-gateway-cache"] == "MISS"
+    assert same.headers["x-gateway-cache-match"] == "exact"
+    assert paraphrase.headers["x-gateway-cache"] == "HIT"
+    assert paraphrase.headers["x-gateway-cache-match"] == "semantic"
+    assert float(paraphrase.headers["x-gateway-cache-similarity"]) == 0.98
+    assert paraphrase.headers["x-gateway-cost-usd"] == "0.0000000000"
+    assert route.call_count == 1
+    assert logged()[-1].cache_hit is True
+    assert logged()[-1].cost_usd == Decimal(0)
+    fresh = await client.post(CHAT, json=b, headers={CC: "no-semantic"})
+    assert fresh.headers["x-gateway-cache"] == "MISS"
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_semantic_hook_never_indexes_fallback(client, monkeypatch):
+    from uuid import uuid4
+    from app.semantic import SemanticHook
+    from tests.helpers.semantic_stub import SemanticStub
+
+    monkeypatch.setattr(settings, "retry_max_retries", 0)
+    redis = use_cache()
+    backend = SemanticStub()
+    monkeypatch.setattr(app.state, "semantic", SemanticHook(backend), raising=False)
+    key = str(uuid4())
+    app.dependency_overrides[require_api_key] = lambda: types.SimpleNamespace(id=key)
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(503, json=_503)
+    )
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body("Fallback"))
+    )
+    result = await client.post(CHAT, json=cacheable("first question", model="e2e-chain"))
+    assert result.status_code == 200
+    assert result.headers["x-gateway-fallbacks"] == "1"
+    assert not redis.data
+    assert not backend.rows

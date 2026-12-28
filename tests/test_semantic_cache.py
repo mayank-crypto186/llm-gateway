@@ -965,3 +965,53 @@ async def test_cancel_after_upsert_rolls_back(pool, isolated_schema, embedder):
         successor = SemanticCache(other, embedder, .9, expected_dim=DIM, cache_version="1")
         assert await successor.store(K1, SCOPE, Q, RESPONSE) is not None
         assert await pool.fetchval(count, K1) == 1
+
+
+@pytest.mark.asyncio
+async def test_gateway_pointer_adapter_against_pgvector(pool, embedder):
+    from app.cache_rules import CacheRules
+    from app.semantic_backend import build_test_semantic_backend
+    from tests.test_cache import make_cache, req, resp
+
+    hook = await build_test_semantic_backend(
+        pool, embedder, revision="pointer-test-v1", threshold=0.90, timeout=2,
+    )
+    exact = make_cache()
+    rules = CacheRules()
+    first_req = req(Q, temperature=0)
+    first = await exact.lookup(first_req, K1, rules)
+    prepared = await hook.lookup(exact, first_req, K1, rules, first)
+    assert prepared.status == "MISS"
+    assert await exact.store(
+        first.key, resp("Paris"), "gemini", "m", "provider", ttl=60,
+        semantic_context=prepared.context,
+    )
+    await hook.index(prepared, first.key, 60)
+
+    async def query(text, key=K1, **kwargs):
+        request = req(text, temperature=0, **kwargs)
+        lookup = await exact.lookup(request, key, rules)
+        return await hook.lookup(exact, request, key, rules, lookup)
+
+    hit = await query("Which city is the capital of France?")
+    assert hit.status == "HIT" and hit.entry.key == first.key
+    assert hit.similarity == pytest.approx(0.95, abs=1e-5)
+    assert (await query("What is the capital of Spain?")).status == "MISS"
+    assert (await query("Which city is the capital of France?", K2)).status == "MISS"
+    assert (await query("Which city is the capital of France?", max_tokens=12)).status == "MISS"
+
+    raw = await pool.fetchrow("SELECT prompt_text, response FROM semantic_cache")
+    assert raw["prompt_text"] is None
+    payload = raw["response"]
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    assert payload["ref"] == first.key
+    assert "Paris" not in json.dumps(payload)
+    assert Q not in json.dumps(payload)
+
+    # Purging gateway pointers cannot clear the offline storage prototype's other records.
+    offline = SemanticCache(pool, embedder, threshold=0.90, expected_dim=DIM, cache_version="offline")
+    await offline.store(K1, offline.make_scope("offline"), Q, RESPONSE)
+    assert await hook.purge() == 1
+    assert await pool.fetchval("SELECT count(*) FROM semantic_cache") == 1
+    assert (await query("Which city is the capital of France?")).status == "MISS"

@@ -36,6 +36,7 @@ from app.admin import register_admin, setup_admin
 from app.tokens import apply_usage, start_encoder_loading
 from app.cache import apply_cache_headers, serve_cache_hit, start_cache, stop_cache, store_after_miss
 from app.cache_rules import CacheControlError, parse_cache_control
+from app.semantic import apply_semantic_headers, start_semantic, stop_semantic
 from app.usage_log import (
     UsageContext,
     build_record,
@@ -60,6 +61,7 @@ async def lifespan(app: FastAPI):
         app.state.breaker_store = None
         app.state.usage_logger = None
         app.state.cache = None
+        app.state.semantic = None
         app.state.loadtest_fake_only = False
 
         # An absent Redis attribute denotes an unconfigured client.
@@ -156,6 +158,7 @@ async def lifespan(app: FastAPI):
 
         # Shut down the cache after usage logging and before shared Redis.
         cleanup.push_async_callback(stop_cache, app)
+        cleanup.push_async_callback(stop_semantic, app)
 
         # Register usage logger cleanup before initialization.
         # AsyncExitStack executes callbacks in reverse registration order,
@@ -168,6 +171,7 @@ async def lifespan(app: FastAPI):
         await start_usage_logging(app)
         setup_admin(app)
         await start_cache(app)
+        await start_semantic(app)
 
         # Initialize token estimation in the background.
         start_encoder_loading()
@@ -286,6 +290,8 @@ async def chat_completions(
             )
 
     cache = getattr(request.app.state, "cache", None)
+    semantic = getattr(request.app.state, "semantic", None)
+    sem = None
     rules = None
     lookup = None
     if cache is not None:
@@ -297,6 +303,14 @@ async def chat_completions(
         apply_cache_headers(response, lookup)
         if lookup.entry is not None:
             return serve_cache_hit(request, response, ctx, lookup.entry)
+        if semantic is not None:
+            sem = await semantic.lookup(cache, req, ctx.key_id, rules, lookup)
+            apply_semantic_headers(response, sem)
+            if sem.entry is not None:
+                return serve_cache_hit(
+                    request, response, ctx, sem.entry, match="semantic",
+                    similarity=sem.similarity,
+                )
 
     result, target, fallbacks = await call_with_fallback(
         targets,
@@ -376,9 +390,12 @@ async def chat_completions(
             )
 
     if lookup is not None and lookup.key is not None and fallbacks == 0:
-        await store_after_miss(
+        stored = await store_after_miss(
             cache, lookup, rules, response, result,
-            target.provider, target.model, usage.source
+            target.provider, target.model, usage.source,
+            semantic_context=sem.context if sem is not None else None,
         )
+        if stored and semantic is not None and sem is not None:
+            await semantic.index(sem, lookup.key, cache.effective_ttl(rules))
 
     return result

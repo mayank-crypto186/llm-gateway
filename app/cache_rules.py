@@ -6,6 +6,7 @@ A comma-separated list of directives, modelled on HTTP's Cache-Control:
     no-cache     skip the lookup, but store the fresh answer (refresh the entry)
     max-age=N    accept a cached answer only if it is younger than N seconds
     ttl=N        keep the answer N seconds (at least 1; capped by CACHE_MAX_TTL_SECONDS)
+    no-semantic  allow exact caching only
     opt-in       cache this request even though it has no temperature or a high one
 
 Names are case-insensitive. Unknown directives are ignored, so newer clients keep working.
@@ -21,7 +22,7 @@ HEADER = "X-Gateway-Cache-Control"
 MAX_HEADER_LENGTH = 256
 
 _SECONDS = re.compile(r"[0-9]{1,9}")  # ASCII digits only (\d would accept other scripts)
-_FLAGS = ("no-store", "no-cache", "opt-in")
+_FLAGS = ("no-store", "no-cache", "opt-in", "no-semantic")
 _NUMBERS = ("max-age", "ttl")
 
 
@@ -36,6 +37,7 @@ class CacheRules:
     max_age: int | None = None
     ttl: int | None = None
     opt_in: bool = False
+    no_semantic: bool = False
 
 
 def parse_cache_control(value: str | None) -> CacheRules:
@@ -72,4 +74,5 @@ def parse_cache_control(value: str | None) -> CacheRules:
         max_age=numbers["max-age"],
         ttl=numbers["ttl"],
         opt_in=flags["opt-in"],
+        no_semantic=flags["no-semantic"],
     )
