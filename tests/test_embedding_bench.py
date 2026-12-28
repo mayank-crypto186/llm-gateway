@@ -44,7 +44,7 @@ def test_starter_dataset_is_well_formed_and_balanced_enough():
 def test_benchmark_runs_end_to_end_with_the_hashing_baseline():
     from scripts.embedding_bench import evaluate
 
-    result = evaluate("hashing", load_pairs("data/paraphrase_pairs.jsonl"), 0.98, runs=5)
+    result = evaluate("hashing", load_pairs("data/dev.jsonl"), 0.98, runs=5)
     assert result["dim"] == 512
     assert result["speed"]["p50_ms"] >= 0
     assert 0 <= result["best_f1"] <= 1
