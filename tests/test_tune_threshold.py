@@ -1,3 +1,4 @@
+import json
 import time
 
 from scripts import embedding_bench as bench, tune_threshold as tune
@@ -50,7 +51,10 @@ def factory_for(table_by_model):
 def run(models, dev, test, factory, **kw):
     defaults = dict(min_precision=0.98, max_p95_ms=1000, margin=0.01, runs=3)
     defaults.update(kw)
-    return run_tuning(models, dev, test, factory=factory, **defaults)
+    # Synthetic worlds have their own holdout. Identity tests call run_tuning directly.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(tune, "CANONICAL_TEST_SHA256", tune.dataset_fingerprint(test))
+        return run_tuning(models, dev, test, factory=factory, **defaults)
 
 
 @pytest.fixture
@@ -220,14 +224,14 @@ def test_test_only_scored_once_at_exact_margin(monkeypatch, separable):
             if label == "time_embedder":
                 assert set(args[1]) == bench._prompts(dev)
             if label == "pair_scores" and args[1] is dev:
-                return [0.87] * 30 + [0.5] * 40
+                return [0.875] * 30 + [0.5] * 40
             if label == "pair_scores" and args[1] is test:
                 return [0.872] * 15 + [0.874] * 20
             return func(*args, **kwargs)
         monkeypatch.setattr(bench, name, spy)
     monkeypatch.setattr(bench, "print_report", lambda *_: pytest.fail("unexpected report"))
     o = run(["good"], dev, test, factory_for({"good": (table, 0)}), margin=0.003)
-    assert calls == ["pair_scores", "time_embedder", "sweep", "recommend", "pair_scores"]
+    assert calls == ["pair_scores", "time_embedder", "sweep", "recommend", "pair_scores", "pair_scores"]
     assert o["threshold"] == 0.873
     result = o["test"]
     assert not {"recommended", "sweep", "best_f1", "speed"} & result.keys()
@@ -308,3 +312,83 @@ def test_missing_dependency_cli_writes_no_settings(tmp_path, monkeypatch):
     report = path.read_text(encoding="utf8")
     assert "the semantic cache should not be enabled yet" in report
     assert "optional model missing" in report and "SEMANTIC_CACHE_" not in report
+
+
+@pytest.mark.parametrize("positive, negative, target, reason", [
+    ([0.805, 0.805], 0.2, 0.98, "undefined precision"),
+    ([0.805, 0.805], 0.9, 0.6, "zero recall"),
+    ([0.805, 0.95], 0.9, 0.6, "precision below target"),
+    ([0.805, 0.95], 0.2, 0.98, None),
+])
+def test_exact_final_dev_gate(monkeypatch, separable, positive, negative, target, reason):
+    dev, test, table = separable
+    calls = []
+    original = tune.evaluate
+
+    def track(model, pairs, *args, **kwargs):
+        calls.append(("dev" if pairs is dev else "test", kwargs.get("threshold")))
+        return original(model, pairs, *args, **kwargs)
+
+    def scores(embedder, pairs):
+        if pairs is dev:
+            return positive + [0.1] * 28 + [negative] + [0.1] * 39
+        assert reason is None, "TEST scored after a failed DEV check"
+        return [0.95] * 15 + [0.1] * 20
+
+    monkeypatch.setattr(tune, "evaluate", track)
+    monkeypatch.setattr(bench, "pair_scores", scores)
+    outcome = run(["m"], dev, test, factory_for({"m": (table, 0)}), min_precision=target)
+    assert outcome["winner"]["recommended"]["threshold"] == 0.8
+    assert calls[:2] == [("dev", None), ("dev", 0.81)]
+    report = render_report(outcome)
+    if reason:
+        assert len(calls) == 2
+        assert outcome["test"] is None and not outcome["passed"]
+        assert reason in report and "TEST was not evaluated" in report
+        assert "SEMANTIC_CACHE_" not in report
+    else:
+        assert calls[2:] == [("test", 0.81)]
+        assert outcome["passed"] and outcome["final_dev"]["recall"] == 1 / 30
+        assert "SEMANTIC_CACHE_THRESHOLD=0.81" in report
+
+
+def test_canonical_and_renamed_reformatted_test(tmp_path):
+    dev = bench.load_pairs("data/dev.jsonl")
+    test = bench.load_pairs("data/test.jsonl")
+    copy = tmp_path / "alternate.jsonl"
+    copy.write_bytes(bench.HELD_OUT.read_bytes())
+    for rows in (test, bench.load_pairs(copy)):
+        assert tune.dataset_fingerprint(rows) == tune.CANONICAL_TEST_SHA256
+    copy.write_text("\n".join(json.dumps(dict(reversed(list(p.items()))), separators=(",", ":"))
+                              for p in test), encoding="utf-8")
+    calls = []
+
+    def unavailable(spec):
+        calls.append(spec)
+        raise ImportError("synthetic")
+
+    run_tuning(["m"], dev, bench.load_pairs(copy), factory=unavailable)
+    assert calls == ["m"]
+
+
+@pytest.mark.parametrize("change", ["dev", "label", "a", "b", "category", "note", "drop"])
+def test_substituted_test_rejected_before_initialization(change, tmp_path):
+    test = bench.load_pairs("data/test.jsonl")
+    if change == "dev":
+        test = bench.load_pairs("data/dev.jsonl")
+    elif change == "drop":
+        test.pop()
+    elif change == "label":
+        test[0]["label"] = 1 - test[0]["label"]
+        assert tune.dataset_fingerprint(test) != tune.CANONICAL_TEST_SHA256
+        test[0]["category"] = "rephrase" if test[0]["label"] else "entity_swap"
+    elif change == "category":
+        test[0]["category"] = "replacement" if not test[0]["label"] else "casual_formal"
+    else:
+        test[0][change] = "replacement"
+    alternate = tmp_path / "test.jsonl"
+    alternate.write_text("\n".join(map(json.dumps, test)), encoding="utf-8")
+    dev, _ = make_world(2, 2, (0.9, 1), (0.1, 0.3), seed=99)
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_tuning(["m"], dev, bench.load_pairs(alternate),
+                   factory=lambda _: pytest.fail("initialized before identity check"))

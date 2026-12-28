@@ -7,12 +7,25 @@ Select on DEV only. A margin above the remaining headroom is capped at 1.0.
 A passing TEST point estimate does not authorize production reuse.
 """
 import argparse
+import hashlib
 from fractions import Fraction
 import json
 import math
 from pathlib import Path
 
 from scripts.embedding_bench import _prompts, _unit_interval, _validate_dataset, evaluate, load_pairs
+from scripts.dataset_tools import norm
+
+
+# Pinned from data/test.jsonl. Review updates per docs/semantic_cache_tuning.md.
+CANONICAL_TEST_SHA256 = "67e3b0698fbd5509db99afc3e50e6185c9b72e8978a2411efd8147e8d9a3852f"
+
+
+def dataset_fingerprint(pairs: list[dict]) -> str:
+    """Preserve row order and all fields, normalizing only prompt identities."""
+    rows = [dict(p, a=norm(p["a"]), b=norm(p["b"])) for p in pairs]
+    encoded = json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
@@ -55,6 +68,8 @@ def run_tuning(models, dev_pairs, test_pairs, min_precision=0.98, max_p95_ms=50.
     _validate_dataset(test_pairs)
     if not _prompts(dev_pairs).isdisjoint(_prompts(test_pairs)):
         raise ValueError("DEV and TEST overlap on normalized prompts")
+    if dataset_fingerprint(test_pairs) != CANONICAL_TEST_SHA256:
+        raise ValueError("TEST fingerprint does not match canonical data/test.jsonl")
 
     dev_results, skipped = [], []
     for spec in models:
@@ -76,11 +91,26 @@ def run_tuning(models, dev_pairs, test_pairs, min_precision=0.98, max_p95_ms=50.
     # Preserve off-grid margins without rounding back onto the DEV sweep.
     adjusted = Fraction(str(winner["recommended"]["threshold"])) + Fraction(str(margin))
     threshold = min(1.0, float(adjusted))
+    final_dev = evaluate(winner["model"], dev_pairs, min_precision, runs,
+                         threshold=threshold, factory=factory)["at_threshold"]
+    outcome.update(threshold=threshold, capped=adjusted > 1, final_dev=final_dev)
+    # A higher threshold can discard true positives while retaining false ones.
+    reasons = []
+    if final_dev["precision"] is None:
+        reasons.append("undefined precision (no predicted matches)")
+    elif final_dev["precision"] < min_precision:
+        reasons.append("precision below target")
+    if final_dev["recall"] <= 0:
+        reasons.append("zero recall")
+    if reasons:
+        outcome["dev_failure"] = "; ".join(reasons)
+        return outcome
+
     test = evaluate(winner["model"], test_pairs, min_precision, runs,
                     threshold=threshold, factory=factory)
     m = test["at_threshold"]
     outcome.update(
-        threshold=threshold, capped=adjusted > 1, test=test,
+        test=test,
         test_precision_ci=wilson(m["tp"], m["tp"] + m["fp"]),
         test_fpr_ci=wilson(m["fp"], m["fp"] + m["tn"]),
         test_recall_ci=wilson(m["tp"], m["tp"] + m["fn"]),
@@ -124,13 +154,20 @@ def render_report(o):
                   "TEST was not evaluated."]
         return "\n".join(lines) + "\n"
 
-    test = o["test"]
-    m = test["at_threshold"]
     threshold = o["threshold"]
+    dev = o["final_dev"]
     lines += ["", "## 2. Choice", "",
               f"{winner['model']} at {threshold} (DEV threshold {winner['recommended']['threshold']}"
               f" plus margin{', capped at 1.0' if o['capped'] else ''}).", "",
-              f"## 3. Held-out test result ({o['test_size']} pairs)", "",
+              f"Final DEV precision {pct(dev['precision'])}, recall {pct(dev['recall'])}."]
+    if "dev_failure" in o:
+        lines += ["", f"Final DEV validation failed: {o['dev_failure']}. "
+                  "TEST was not evaluated. Semantic cache reuse must remain disabled."]
+        return "\n".join(lines) + "\n"
+
+    test = o["test"]
+    m = test["at_threshold"]
+    lines += ["", f"## 3. Held-out test result ({o['test_size']} pairs)", "",
               "| Metric | Estimate | 95% interval (Wilson) |", "|---|---|---|"]
     for key, name in (("precision", "Precision"), ("recall", "Recall"), ("fpr", "False-positive rate")):
         lo, hi = o[f"test_{key}_ci"]
