@@ -39,6 +39,21 @@ def _csv(handle):
     return rows
 
 
+def _csv_note(pair):
+    """Canonicalize only the CSV cell, never the fingerprinted pair."""
+    note = pair.get("note")
+    if note is None:
+        return ""
+    if not isinstance(note, str):
+        raise ValueError("note must be a string or null")
+    return note
+
+
+def validate_notes(pairs):
+    for pair in pairs:
+        _csv_note(pair)
+
+
 def read_pairs(path):
     path = Path(path)
     with path.open(encoding="utf-8-sig", newline="") as handle:
@@ -62,6 +77,7 @@ def read_pairs(path):
         raise ValueError("expected a list of pairs")
     if any(set(row) - {"a", "b", "category", "label", "note"} for row in rows):
         raise ValueError("unexpected pair fields")
+    validate_notes(rows)
     return rows
 
 
@@ -84,10 +100,11 @@ def metadata(model, revision, dimension, pairs, threshold, runs):
 
 def _row(pair, meta):
     return {**meta, "a": pair["a"], "b": pair["b"], "label": str(pair["label"]),
-            "category": pair.get("category") or "", "note": pair.get("note", "")}
+            "category": pair.get("category") or "", "note": _csv_note(pair)}
 
 
 def write_scores(path, pairs, scores, meta, speed):
+    validate_notes(pairs)
     timing = {key: speed[key] for key in ("p50_ms", "p95_ms")} if speed else {}
     with path.open("x", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, [*_row(pairs[0], meta), *timing, "similarity"])

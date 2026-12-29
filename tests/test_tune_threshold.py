@@ -542,6 +542,57 @@ def exported(tmp_path, monkeypatch):
                 scores_in=directory, factory=lambda _: pytest.fail("initialized during replay"))
 
 
+@pytest.mark.parametrize("fields,cell", [
+    ({}, ""), ({"note": ""}, ""), ({"note": None}, ""),
+    ({"note": '  exact, "text"\nnext  '}, '  exact, "text"\nnext  '),
+])
+def test_note_export_replay_preserves_identity(tmp_path, monkeypatch, fields, cell):
+    dev = tune.read_pairs("data/dev.jsonl")
+    dev[0].pop("note", None)
+    dev[0].update(fields)
+    original = json.dumps(dev)
+    fingerprint = tune.dataset_fingerprint(dev)
+    directory = tmp_path / "scores"
+    monkeypatch.setattr(bench, "pair_scores", lambda e, p: [.979 if r["label"] else .2 for r in p])
+    args = dict(models=["hashing"], dev_pairs=dev, test_pairs=bench.reviewed_test(), margin=.006)
+    live = run_tuning(**args, scores_out=directory)
+    with (directory / "dev-0.csv").open(encoding="utf8", newline="") as handle:
+        assert next(csv.DictReader(handle))["note"] == cell
+    replay = run_tuning(**args, scores_in=directory, dimensions=[512],
+                        factory=lambda _: pytest.fail("model initialized during replay"))
+    assert replay["passed"] and replay["final_dev"] == live["final_dev"]
+    assert json.dumps(dev) == original
+    assert tune.dataset_fingerprint(dev) == fingerprint
+    if fields == {"note": None}:
+        dev[0]["note"] = ""
+        with pytest.raises(ValueError, match="metadata"):
+            run_tuning(**args, scores_in=directory, dimensions=[512])
+
+
+@pytest.mark.parametrize("note", [True, False, 0, 1.5, [], {}])
+def test_invalid_notes_rejected_before_embedding(tmp_path, note):
+    dev = tune.read_pairs("data/dev.jsonl")
+    test = bench.reviewed_test()
+    dev[-1]["note"] = note
+    for suffix, body in [("json", json.dumps(dev)), ("jsonl", "\n".join(map(json.dumps, dev)))]:
+        path = tmp_path / ("pairs." + suffix)
+        path.write_text(body, encoding="utf8")
+        with pytest.raises(ValueError, match="note must be a string or null"):
+            tune.read_pairs(path)
+
+    def forbidden(_):
+        pytest.fail("initialized before note validation")
+
+    for threshold in (None, .9):
+        with pytest.raises(ValueError, match="note must be a string or null"):
+            bench.evaluate("hashing", dev, .98, 1, threshold=threshold, factory=forbidden)
+    with pytest.raises(ValueError, match="note must be a string or null"):
+        run_tuning(["hashing"], dev, test, factory=forbidden)
+    test[-1]["note"] = note
+    with pytest.raises(ValueError, match="note must be a string or null"):
+        run_tuning(["hashing"], dev[:-1], test, factory=forbidden)
+
+
 def test_replay_and_canonical_integrity(exported, monkeypatch, tmp_path):
     result = run_tuning(**exported)
     assert result["passed"] and result["replayed"]

@@ -27,7 +27,7 @@ import numpy as np
 
 from app.semantic_cache import normalize_prompt, vector_literal
 from scripts.dataset_tools import load as load_pairs, norm, validate
-from scripts.tuning_io import CANONICAL_TEST_SHA256, dataset_fingerprint
+from scripts.tuning_io import CANONICAL_TEST_SHA256, dataset_fingerprint, validate_notes
 
 
 HELD_OUT = Path(__file__).resolve().parents[1] / "data" / "test.jsonl"
@@ -56,6 +56,7 @@ def _validate_dataset(pairs):
     errors, _ = validate(pairs)
     if errors:
         raise ValueError(errors[0])
+    validate_notes(pairs)
     if {pair["label"] for pair in pairs} != {0, 1}:
         raise ValueError("evaluation requires both classes")
 
@@ -66,6 +67,7 @@ def _prompts(pairs):
 
 def pair_scores(embedder, pairs: list[dict]) -> np.ndarray:
     """Use the gateway prompt and pgvector serialization path once per unique prompt."""
+    validate_notes(pairs)
     vectors = {}
 
     def unit(text):
@@ -185,6 +187,7 @@ def recommend(rows: list[dict], min_precision: float = 0.98) -> dict | None:
 
 def category_breakdown(pairs: list[dict], scores, threshold: float) -> dict:
     """Calculate errors per category at a fixed threshold."""
+    validate_notes(pairs)
     _unit_interval("threshold", threshold)
     predictions = _validate_scores(scores, len(pairs)) >= threshold
     return _breakdown(pairs, predictions)
