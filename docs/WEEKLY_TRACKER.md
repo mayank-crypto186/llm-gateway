@@ -641,4 +641,6 @@ Known limitations:
 - Purging Redis entries and PostgreSQL pointers is not an atomic
   cross-storage operation during concurrent writes.
 - Background pointer cleanup scheduling, production model
-  initialization and threshold tuning remain future work.
+  initialization remain future work.
+- [Offline threshold tuning](semantic_cache_tuning.md) now supports DEV selection,
+  fixed TEST evaluation and score replay. Production semantic reuse stays disabled.

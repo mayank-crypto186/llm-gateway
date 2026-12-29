@@ -479,6 +479,19 @@ the `no-semantic` cache-control directive. Exact hits report
 and its similarity. Both use the existing zero-cost hit accounting.
 See [the contracts](docs/contracts.md) for limitations and test-only setup.
 
+## Offline semantic threshold evaluation
+
+Use the [tuning guide](docs/semantic_cache_tuning.md) for DEV selection, held-out
+evaluation and score replay. Run the hashing baseline from the repository root
+with development dependencies installed and a fresh output path.
+
+```powershell
+python -m scripts.tune_threshold --models hashing --out hashing-run.md
+```
+
+Exit 1 means no candidate qualified or held-out precision failed. Hashing is
+a diagnostic baseline only. Production semantic reuse stays disabled.
+
 ## Configuration
 
 See [`.env.example`](.env.example) for the full example. Defaults below are

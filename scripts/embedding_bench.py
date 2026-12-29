@@ -3,7 +3,7 @@
     python -m scripts.embedding_bench --models hashing fastembed:BAAI/bge-small-en-v1.5 \
         fastembed:sentence-transformers/all-MiniLM-L6-v2 --pairs data/dev.jsonl
 
-Development mode reports the following. With --threshold, only fixed-threshold evaluation and speed are recorded:
+Development mode reports the following. With --threshold, only fixed-threshold evaluation results are recorded:
   - speed: load time, latency for one prompt (p50/p95), and batch throughput.
   - quality: how well cosine similarity separates real paraphrases from look-alike questions.
   - a recommended threshold.
@@ -16,6 +16,7 @@ Workflow:
 The held-out test set must only be evaluated once, using a threshold selected on dev.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -24,10 +25,22 @@ import time
 
 import numpy as np
 
+from app.semantic_cache import normalize_prompt, vector_literal
 from scripts.dataset_tools import load as load_pairs, norm, validate
+from scripts.tuning_io import CANONICAL_TEST_SHA256, dataset_fingerprint, validate_notes
 
 
 HELD_OUT = Path(__file__).resolve().parents[1] / "data" / "test.jsonl"
+TEST_FILE_SHA256 = "e2c8d62d1fb815659fa7626dd6ac5a52da70ffb058b48198f37ab6d40a39ea6a"
+
+
+def reviewed_test():
+    raw = HELD_OUT.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != TEST_FILE_SHA256:
+        raise ValueError("canonical TEST file integrity check failed")
+    return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
 COSINE_TOLERANCE = 1e-6  # Allow small rounding errors in normalized dot products.
 
 
@@ -43,6 +56,7 @@ def _validate_dataset(pairs):
     errors, _ = validate(pairs)
     if errors:
         raise ValueError(errors[0])
+    validate_notes(pairs)
     if {pair["label"] for pair in pairs} != {0, 1}:
         raise ValueError("evaluation requires both classes")
 
@@ -52,10 +66,22 @@ def _prompts(pairs):
 
 
 def pair_scores(embedder, pairs: list[dict]) -> np.ndarray:
-    """Cosine similarity of each pair."""
-    a = embedder.embed_sync([p["a"] for p in pairs])
-    b = embedder.embed_sync([p["b"] for p in pairs])
-    return np.sum(a * b, axis=1)
+    """Use the gateway prompt and pgvector serialization path once per unique prompt."""
+    validate_notes(pairs)
+    vectors = {}
+
+    def unit(text):
+        key = normalize_prompt(text)
+        if key not in vectors:
+            batch = np.asarray(embedder.embed_sync([key]))
+            if batch.shape != (1, embedder.dim):
+                raise ValueError("unexpected embedding shape")
+            literal = vector_literal(batch[0], embedder.dim)
+            values = np.asarray(json.loads(literal), dtype=np.float32).astype(np.float64)
+            vectors[key] = values / np.linalg.norm(values)
+        return vectors[key]
+
+    return np.array([math.fsum(unit(p["a"]) * unit(p["b"])) for p in pairs])
 
 
 def _validate_scores(scores, expected_count: int) -> np.ndarray:
@@ -161,6 +187,7 @@ def recommend(rows: list[dict], min_precision: float = 0.98) -> dict | None:
 
 def category_breakdown(pairs: list[dict], scores, threshold: float) -> dict:
     """Calculate errors per category at a fixed threshold."""
+    validate_notes(pairs)
     _unit_interval("threshold", threshold)
     predictions = _validate_scores(scores, len(pairs)) >= threshold
     return _breakdown(pairs, predictions)
@@ -206,7 +233,7 @@ def time_embedder(embedder, texts: list[str], runs: int = 30) -> dict:
 
     return {
         "p50_ms": statistics.median(singles),
-        "p95_ms": singles[int(0.95 * (len(singles) - 1))],
+        "p95_ms": singles[math.ceil(0.95 * len(singles)) - 1],
         "batch_per_s": len(texts) / batch_seconds if batch_seconds else float("inf"),
     }
 
@@ -217,6 +244,9 @@ def evaluate(
     min_precision: float,
     runs: int,
     threshold: float | None = None,
+    factory=None,
+    replay=None,
+    capture=None,
 ) -> dict:
     from app.embeddings import create_embedder
 
@@ -227,36 +257,40 @@ def evaluate(
     if threshold is not None:
         _unit_interval("threshold", threshold)
     else:
-        held_out = load_pairs(HELD_OUT)
+        held_out = reviewed_test()
         _validate_dataset(held_out)
         if not _prompts(pairs).isdisjoint(_prompts(held_out)):
             raise ValueError("held-out prompt overlap requires --threshold")
 
-    start = time.perf_counter()
-    embedder = create_embedder(spec)
-    load_seconds = time.perf_counter() - start
-
     labels = np.array([pair["label"] for pair in pairs])
-
-    # Use float64 to avoid threshold rounding from float32 scores.
-    scores = _validate_scores(pair_scores(embedder, pairs), len(pairs))
-
-    texts = sorted({
-        text
-        for pair in pairs
-        for text in (pair["a"], pair["b"])
-    })
-
+    if replay is None:
+        start = time.perf_counter()
+        embedder = (factory or create_embedder)(spec)
+        load_seconds = time.perf_counter() - start
+        dim = embedder.dim
+        raw_scores = pair_scores(embedder, pairs)
+    else:
+        dim, raw_scores, speed = replay
+        load_seconds = None
+    scores = _validate_scores(raw_scores, len(pairs))
+    if capture is not None:
+        capture.extend(scores.tolist())
     common = {
-        "model": spec,
-        "dim": embedder.dim,
-        "load_s": round(load_seconds, 2),
-        "speed": time_embedder(embedder, texts, runs),
+        "model": spec, "dim": dim, "load_s": load_seconds,
+        "hard_negatives": int(np.sum((labels == 0) & (scores >= 0.80))),
     }
 
     # Fixed-threshold mode must never inspect alternative thresholds.
     if threshold is not None:
         predicted = scores >= threshold
+        false_positives, misses = [], []
+        for pair, score, match in zip(pairs, scores, predicted, strict=True):
+            if match != pair["label"]:
+                errors = false_positives if match else misses
+                errors.append({
+                    "a": pair["a"], "b": pair["b"], "score": float(score),
+                    "category": pair.get("category") or "unknown",
+                })
 
         return {
             **common,
@@ -264,9 +298,15 @@ def evaluate(
             "threshold_used": threshold,
             "at_threshold": _metrics(predicted, labels, threshold),
             "by_category": _breakdown(pairs, predicted),
+            "false_positive_pairs": false_positives,
+            "missed_pairs": misses,
         }
 
     # Development-only threshold selection.
+    if replay is None:
+        texts = sorted({normalize_prompt(p[field]) for p in pairs for field in ("a", "b")})
+        speed = time_embedder(embedder, texts, runs)
+    common["speed"] = speed
     rows = sweep(scores, labels)
     positive_scores = scores[labels == 1]
     negative_scores = scores[labels == 0]
@@ -427,6 +467,11 @@ def main():
 
     try:
         pairs = load_pairs(args.pairs)
+        if args.held_out:
+            _validate_dataset(pairs)
+            if len(args.models) != 1 or dataset_fingerprint(pairs) != CANONICAL_TEST_SHA256:
+                raise ValueError("held-out mode requires one model and canonical TEST pairs")
+            pairs = reviewed_test()
     except ValueError as exc:
         parser.error(str(exc))
 

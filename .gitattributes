@@ -1,0 +1,2 @@
+# Pin the reviewed holdout bytes across Windows and Linux checkouts.
+data/test.jsonl text eol=lf
