@@ -13,6 +13,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HELD_OUT = ROOT / "data" / "test.jsonl"
+# Reviewed 44-pair TEST split from PR #47; update only with a reviewed dataset change.
+CANONICAL_TEST_SHA256 = "e34224e1ab55ca52314172610e552445b0472fd55bbd6f741e10f50197720bc4"
 GRID = (.80, .85, .90, .92, .94, .95, .96, .97, .98, .99, 1.0)
 DEFAULT_THRESHOLD = .95
 DEFAULT_MAX_CHARS = 2000
@@ -129,8 +131,8 @@ def load_pairs(path):
 
 
 def guard_development(pairs, *, held_out=None):
-    # Missing canonical holdout must fail closed. Names and CSV replays do not bypass this.
-    test, _ = load_pairs(HELD_OUT if held_out is None else held_out)
+    # Missing or modified canonical holdout must fail closed, including CSV replay.
+    test = load_reviewed_holdout(held_out)
     protected = {identity(t) for p in test for t in (p.a, p.b)}
     if any(identity(t) in protected for p in pairs for t in (p.a, p.b)):
         raise DataError("held-out prompt overlap: use one fixed --threshold or --check")
@@ -147,15 +149,22 @@ def normalized_pair_fingerprint(pairs):
     return hashlib.sha256(packed.encode("utf-8")).hexdigest()
 
 
-def guard_held_out(pairs):
-    """Require the complete canonical labelled holdout, not merely a fixed threshold."""
-    canonical, duplicates = load_pairs(HELD_OUT)
+def load_reviewed_holdout(path=None):
+    """Fail closed if the on-disk holdout differs from the reviewed fingerprint."""
+    canonical, duplicates = load_pairs(HELD_OUT if path is None else path)
     if duplicates:
         raise DataError("canonical held-out dataset contains duplicate pairs")
-    expected = normalized_pair_fingerprint(canonical)
-    if normalized_pair_fingerprint(pairs) != expected:
+    if normalized_pair_fingerprint(canonical) != CANONICAL_TEST_SHA256:
+        raise DataError("canonical held-out dataset fingerprint mismatch; review data/test.jsonl")
+    return canonical
+
+
+def guard_held_out(pairs):
+    """Require the complete reviewed labelled holdout, not merely a fixed threshold."""
+    load_reviewed_holdout()
+    if normalized_pair_fingerprint(pairs) != CANONICAL_TEST_SHA256:
         raise DataError("--held-out requires the complete canonical data/test.jsonl dataset")
-    return expected
+    return CANONICAL_TEST_SHA256
 
 
 def valid_similarity(value):

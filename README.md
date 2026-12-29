@@ -391,7 +391,11 @@ experimental semantic cache.
 It reports precision, recall, false-positive rates, one-sided
 Wilson confidence bounds and evidence-based threshold candidates.
 
-Run the deterministic hashing baseline:
+Run the deterministic hashing baseline on the development dataset:
+
+```bash
+python -m scripts.semantic_tuning data/dev.jsonl --model hashing
+```
 
 ### Per-request cache rules
 
@@ -402,11 +406,7 @@ Run the deterministic hashing baseline:
 | `no-store` | Bypass cache lookup and storage |
 | `max-age=N` | Accept entries younger than N seconds |
 | `ttl=N` | Set the lifetime of a newly stored response, subject to the configured cap |
-Run the deterministic hashing baseline:
 
-```bash
-python -m scripts.semantic_tuning data/dev.jsonl --model hashing
-```
 Multiple directives can be combined using commas.
 
 ```http

@@ -127,6 +127,21 @@ DEV inputs, renamed DEV copies, changed labels, missing pairs, duplicate
 input pairs, and inputs that would exclude overlong held-out prompts are
 rejected. CSV replay also requires matching canonical identity and fixed
 evaluation provenance. A missing or invalid canonical dataset fails closed.
+The expected fingerprint is pinned in the code as `CANONICAL_TEST_SHA256`
+for the reviewed 44-pair PR #47 split. Both DEV leakage checks and held-out
+evaluation (including CSV replay) verify the on-disk canonical dataset
+against this trusted digest before proceeding. Editing the canonical file
+cannot redefine the accepted holdout. Formatting, normalized prompt identity,
+pair ordering and side ordering retain their existing equivalence rules; the
+digest covers normalized labelled pairs and categories, not optional notes.
+
+Only update the pinned fingerprint alongside an explicitly reviewed dataset
+change. For a reviewed replacement, compute the new digest from the reviewed
+file using `normalized_pair_fingerprint(load_pairs(HELD_OUT)[0])`, update the
+constant and dataset in the same reviewed change, and rerun the tuning,
+dataset and integration tests. Do not automatically regenerate the digest
+during evaluation.
+
 A verified report contains the normalized holdout fingerprint. Ordinary
 fixed-threshold diagnostics on DEV are allowed but do not receive that
 held-out verification marker. This verifies content identity, not the

@@ -33,6 +33,12 @@ class TestOfflineTuning(unittest.TestCase):
         self.guard = patch.object(tuning, "HELD_OUT", self.protected)
         self.guard.start()
         self.addCleanup(self.guard.stop)
+        # Pin the synthetic fixture before any test mutates its on-disk content.
+        canonical, _ = tuning.load_pairs(self.protected)
+        digest = patch.object(tuning, "CANONICAL_TEST_SHA256",
+                              tuning.normalized_pair_fingerprint(canonical))
+        digest.start()
+        self.addCleanup(digest.stop)
         self.scored = [scored_pair(1, True, .96), scored_pair(2, False, .92)]
 
     def metadata(self, scores=None, mode="development"):
@@ -262,9 +268,69 @@ class TestOfflineTuning(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("must originate from fixed-threshold evaluation", errors.getvalue())
 
+    def test_mutated_canonical_path_cannot_redefine_holdout(self):
+        rows = [
+            {"a": "replacement one", "b": "replacement two", "label": 1},
+            {"a": "replacement three", "b": "replacement four", "label": 0},
+        ]
+        write_pairs(self.protected, rows)
+        mutated, _ = tuning.load_pairs(self.protected)
+        with self.assertRaisesRegex(tuning.DataError, "fingerprint mismatch"):
+            tuning.guard_held_out(mutated)
+        with self.assertRaisesRegex(tuning.DataError, "fingerprint mismatch"):
+            tuning.guard_development([s.pair for s in self.scored])
+        # The CLI must reject even if the input is the modified canonical file itself.
+        output = self.root / "report.json"
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), patch.object(tuning, "score_pairs") as embed:
+            code = tuning.main([str(self.protected), "--model", "hashing",
+                                "--held-out", "--threshold", ".95", "--json", str(output)])
+        self.assertEqual(code, 1)
+        self.assertIn("fingerprint mismatch", errors.getvalue())
+        embed.assert_not_called()
+        self.assertFalse(output.exists())
+
+    def test_mutated_canonical_rejects_replay_of_original_and_replacement(self):
+        canonical, _ = tuning.load_pairs(self.protected)
+        rows = [
+            {"a": p.a, "b": p.b, "label": int(p.same), "category": "changed"}
+            for p in canonical
+        ]
+        write_pairs(self.protected, rows)
+        mutated, _ = tuning.load_pairs(self.protected)
+        for pairs in (canonical, mutated):
+            with self.subTest(pairs=pairs):
+                scores = [tuning.Score(p, .96 if p.same else .1) for p in pairs]
+                path = self.root / "scores.csv"
+                tuning.write_scores(path, scores, self.metadata(scores, mode="fixed"))
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors):
+                    code = tuning.main(["--scores-in", str(path), "--held-out", "--threshold", ".95"])
+                self.assertEqual(code, 1)
+                self.assertIn("fingerprint mismatch", errors.getvalue())
+
+    def test_canonical_format_only_change_preserves_identity(self):
+        canonical, _ = tuning.load_pairs(self.protected)
+        write_pairs(self.protected, [
+            {"a": p.b.upper(), "b": "  " + p.a + "  ", "label": int(p.same), "category": p.category}
+            for p in reversed(canonical)
+        ])
+        self.assertEqual(tuning.guard_held_out(canonical), tuning.CANONICAL_TEST_SHA256)
+
     def test_fixed_dev_report_is_not_verified_holdout(self):
         report = tuning.make_report(self.scored, self.metadata(), fixed=.95)
         self.assertNotIn("held_out_verified", report)
+
+class TestReviewedHoldout(unittest.TestCase):
+    def test_repository_holdout_matches_pinned_digest(self):
+        # No monkeypatch: this detects drift in the actual reviewed dataset.
+        canonical, duplicates = tuning.load_pairs(tuning.HELD_OUT)
+        self.assertEqual(len(canonical), 44)
+        self.assertEqual(duplicates, 0)
+        self.assertEqual(tuning.normalized_pair_fingerprint(canonical),
+                         tuning.CANONICAL_TEST_SHA256)
+        self.assertEqual(tuning.guard_held_out(canonical), tuning.CANONICAL_TEST_SHA256)
+
 
 class TestEmbeddingIntegration(unittest.IsolatedAsyncioTestCase):
     async def test_gateway_preprocessing_and_hashing(self):
@@ -289,7 +355,10 @@ class TestEmbeddingIntegration(unittest.IsolatedAsyncioTestCase):
             ]
             write_pairs(canonical, rows)
             write_pairs(renamed, list(reversed(rows)))
-            with patch.object(tuning, "HELD_OUT", canonical):
+            pairs, _ = tuning.load_pairs(canonical)
+            digest = tuning.normalized_pair_fingerprint(pairs)
+            with (patch.object(tuning, "HELD_OUT", canonical),
+                  patch.object(tuning, "CANONICAL_TEST_SHA256", digest)):
                 for path in (canonical, renamed):
                     with self.subTest(path=path.name), contextlib.redirect_stdout(io.StringIO()):
                         output = root / "report.json"
