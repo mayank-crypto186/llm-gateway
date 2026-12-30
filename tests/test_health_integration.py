@@ -8,6 +8,7 @@ import pytest_asyncio
 import respx
 from fastapi import FastAPI
 from app import main
+from app.routing import build_routing
 from app.main import app, require_api_key
 from app.breaker import InMemoryBreakerStore
 from app.provider_health import HealthTracker
@@ -346,6 +347,7 @@ async def test_lifespan_initializes_and_closes_redis(monkeypatch):
     monkeypatch.setattr(main, "Redis", FakeRedis)
     monkeypatch.setattr(main, "GroqProvider", FakeProvider)
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    monkeypatch.setattr(main, "load_routing", lambda router: build_routing({}, router))
     monkeypatch.setattr(
     main,
     "load_router",
@@ -377,6 +379,7 @@ async def test_lifespan_skips_redis_when_not_configured(monkeypatch):
     monkeypatch.setattr(main, "db_lifespan", fake_db_lifespan)
     monkeypatch.setattr(main, "GroqProvider", FakeProvider)
     monkeypatch.setattr(main, "GeminiProvider", FakeProvider)
+    monkeypatch.setattr(main, "load_routing", lambda router: build_routing({}, router))
     monkeypatch.setattr(
     main,
     "load_router",
@@ -454,6 +457,7 @@ async def test_pricing_startup_failure_closes_resources(
         lambda: gemini,
     )
 
+    monkeypatch.setattr(main, "load_routing", lambda router: build_routing({}, router))
     monkeypatch.setattr(
         main,
         "load_router",
@@ -484,3 +488,41 @@ async def test_pricing_startup_failure_closes_resources(
     gemini.aclose.assert_awaited_once()
 
     assert closed == ["database"]
+
+@pytest.mark.asyncio
+async def test_invalid_routing_file_fails_startup_and_closes_resources(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from app.routing import RoutingConfigError
+
+    closed = []
+    @asynccontextmanager
+    async def fake_db_lifespan(app):
+        try:
+            yield
+        finally:
+            closed.append("database")
+
+    groq = SimpleNamespace(aclose=AsyncMock())
+    gemini = SimpleNamespace(aclose=AsyncMock())
+    monkeypatch.setattr(main, "db_lifespan", fake_db_lifespan)
+    monkeypatch.setattr(main, "GroqProvider", lambda: groq)
+    monkeypatch.setattr(main, "GeminiProvider", lambda: gemini)
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "budget_fail_open", True)
+    monkeypatch.setattr(settings, "model_routes_path", "")
+    path = tmp_path / "invalid-rules.yaml"
+    path.write_text(
+        "routes:\n  auto:\n    tiers: {cheap: cheap-first, strong: default}\n"
+        "    default: strong\n    rules:\n      - name: broken\n"
+        "        tier: cheap\n        when: {max_charrs: 5}\n",
+        encoding="utf8",
+    )
+    monkeypatch.setattr(settings, "routing_rules_path", str(path))
+    test_app = FastAPI()
+    with pytest.raises(RoutingConfigError, match="invalid-rules.yaml.*unknown condition"):
+        async with main.lifespan(test_app):
+            pytest.fail("Startup unexpectedly succeeded")
+    groq.aclose.assert_awaited_once()
+    gemini.aclose.assert_awaited_once()
+    assert closed == ["database"]
+    assert test_app.state.routing is None

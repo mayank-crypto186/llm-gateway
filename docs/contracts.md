@@ -558,10 +558,12 @@ Tokenizer: `cl100k_base`
 - Model routes are configured in `app/model_routes.yaml` (override with
   `MODEL_ROUTES_PATH`). Direct model names map to a provider; model groups
   contain an ordered list of provider/model targets. Names must be unique.
-- `Router.resolve` rejects unknown model names with HTTP 404
-  `model_not_found` before making a provider request.
+- The routing rules layer resolves a configured routed model before calling
+  `Router.resolve`. Unknown names still return HTTP 404 `model_not_found`
+  before making a provider request.
 - Authenticated `GET /v1/models` advertises the configured model names and
-  groups. It reflects the same routing configuration used for chat requests.
+  groups (including `cheap-first`). Routed aliases such as `auto` are not
+  advertised by this endpoint yet.
 - Each target gets its own retry attempts. Fallback can occur for eligible
   provider failures, including circuit-open rejections, missing or invalid
   provider credentials and upstream 404 responses. Unsupported client input
@@ -774,7 +776,7 @@ PostgreSQL table.
 | `created_at` | UTC record creation timestamp |
 | `key_id` | Authenticated API-key UUID stored as text |
 | `request_id` | Request correlation identifier |
-| `requested_model` | Model or model group requested by the client |
+| `requested_model` | Original client model, group or routed alias (e.g. `auto`) |
 | `provider` | Serving provider, when known |
 | `model` | Actual serving model, when known |
 | `status` | `ok`, `error` or `disconnected` |
@@ -788,6 +790,8 @@ PostgreSQL table.
 | `cost_usd` | Calculated Decimal cost, or NULL when unknown |
 | `latency_ms` | Request processing duration in milliseconds |
 | `cache_hit` | True for responses served from the response cache; false otherwise. |
+| `route_tier` | Selected tier, or NULL when not routed. |
+| `route_rule` | Matching rule name, `default`, `override`, `disabled`, or NULL when not routed. |
 
 Usage records do not contain raw API keys, prompts or
 completion content.
@@ -1123,3 +1127,65 @@ second-stage failure returns 503 after exact deletion. Neither stage provides
 atomic invalidation during concurrent writes. Old pointers cannot serve a
 missing or unbound exact answer. The prototype has no background pointer cleanup
 scheduler; storage expiry and per-namespace capacity still apply.
+
+## Routing rules (Week 4 Day 5)
+
+Send `"model": "auto"` to choose a tier using deterministic request heuristics.
+`app/routing_rules.yaml` (override with `ROUTING_RULES_PATH`) defines
+named routes, their tiers, ordered rules, and their default tier. Tier targets
+are existing models or groups in `app/model_routes.yaml`. The shipped
+`auto` route defaults to `strong` (the existing `default` group).
+`cheap` uses `cheap-first`: Groq `openai/gpt-oss-20b`, then Gemini
+`gemini-3.6-flash`. A tier preserves its group's retry/fallback chain.
+Tier names describe the policy decision, not a guarantee of the actual
+serving provider, price, or answer quality.
+
+The first rule whose conditions all hold wins. Conditions are inclusive
+`min_chars`/`max_chars` (all message text),
+`min_messages`/`max_messages`, `contains_any`/`contains_none`
+(lowercase substring matching on only the last user message), `code_block`
+(triple-backtick fence anywhere), `non_text` (non-text content parts),
+and `has_system`. Every rule requires at least one condition. Keyword
+lists are English only. Unknown conditions, invalid bounds or targets,
+duplicate YAML keys, reserved rule names and cache identity collisions
+are configuration errors at startup. To use custom model routes, supply
+compatible routing rules (an empty `routes: {}` is allowed).
+
+### Request header and settings
+
+- `X-Gateway-Route: cheap|strong` overrides a routed alias's decision;
+  surrounding whitespace and case are normalized, and a blank value is ignored.
+  An unknown tier returns HTTP 400 `invalid_route_override` listing valid tiers.
+- `ROUTING_ALLOW_OVERRIDE=false` ignores the header; it is not validated.
+- `ROUTING_ENABLED=false` uses the route's default tier and ignores overrides.
+- A direct model or model group is never routed; the header is ignored.
+
+### Response headers and usage
+
+Successful routed replies include `X-Gateway-Route-Tier` and
+`X-Gateway-Route-Rule` (rule name, `default`, `override`, or `disabled`),
+including streaming and cache hits. The actual serving provider and model
+continue to appear in `X-Gateway-Provider` and `X-Gateway-Model`.
+The usage writer adds nullable `route_tier` and `route_rule` columns at startup
+under the existing schema advisory lock. `requested_model` stays `auto`;
+direct requests leave the new fields NULL. Errors after a decision can record
+that decision in usage, but do not carry route response headers. Routing logs
+include the route name, tier, rule and counts, never prompt text.
+
+### Cache isolation and offline check
+
+Both exact and experimental semantic cache identity use `auto#cheap` or
+`auto#strong`, not bare `auto`; the provider request and original usage
+identity are unchanged. Same-tier hits reuse entries even if an override
+selected the tier; the headers/log always describe the current decision.
+Authentication, rate limits, budgets, fallback-only cache exclusion and
+zero-cost hit accounting remain unchanged. Production semantic reuse
+remains disabled. Purge existing response cache entries before changing a
+tier's target mapping if old answers would be incompatible.
+
+Run from the repository root:
+`python -m scripts.route_check --explain "Write a function that parses CSV"`
+or `python -m scripts.route_check --file data/routing_examples.txt`.
+No provider calls are made. Use only non-private prompts in committed examples.
+The fake-only admin preflight still accepts direct model/group names; verify
+both `cheap-first` and `default` before marked fake-only `auto` calls.

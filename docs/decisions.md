@@ -875,3 +875,50 @@ prolonging fallback routing through cached responses.
   use explicit controlled embeddings and a disposable database. Model selection,
   production lifecycle, cleanup scheduling and operational validation remain
   follow-up work.
+
+## Week 4 Day 5 — Deterministic tier routing
+
+- Default-strong and explicit cheap eligibility favor answer quality when
+  a heuristic is uncertain. Ordered rules provide a deterministic explanation
+  without a learned classifier or extra model call.
+- Count characters and messages across all context (not a warm-up-dependent
+  token estimator). Match lowercase keywords only in the last user message.
+  A false keyword match deliberately errs toward strong.
+- The cheap tier uses the existing priced Groq `openai/gpt-oss-20b` model
+  with a Gemini fallback, not the retired Llama model. Actual settled cost
+  always depends on the provider/model that answered.
+- Keep tier policy separate from the existing router and from provider-key
+  balancing. The original requested alias remains available to usage logging.
+- Include the tier in both exact and semantic cache identities, and reject
+  names that collide with an internal cache alias. Different target
+  mappings may require a cache purge.
+- Only offline tuning and controlled test paths have semantic evaluation
+  support; the gateway does not activate production semantic reuse.
+
+### Offline rule tuning
+
+The bundled `data/routing_examples.txt` contains 40 synthetic, non-private
+prompts. Original short-and-simple policy: 28 cheap (70%), 12 strong (30%).
+Manual heuristic inspection identified nine complex cheap assignments
+covering distributed-cache design, integral evaluation, proof, schema migration,
+troubleshooting, SQL optimization, contract review, security, and
+fault-tolerant architecture.
+
+Added conservative substring markers `design`, `integral`, `proof`,
+`migration`, `troubleshoot`, `optimiz`, `optimis`, `contract`,
+`security`, and `architecture`. Replaying the same examples yielded
+19 cheap (47.5%) and 21 strong (52.5%). The CLI rounds the displayed
+percentages. The benign "plural of analysis" remains strong by design.
+This is a tuning sample, not independent evidence of routing accuracy.
+Fake-provider cost-per-tier verification passed, demonstrating
+an 87.54% simulated reduction for comparable cheap and strong
+requests. Real provider charges and independent answer-quality
+comparisons remain unverified.
+
+### Limitations
+
+English substring heuristics miss some complex requests and may over-route
+benign ones. No per-key or budget-aware tier choice. Routed aliases are not
+in `/v1/models` yet. Actual savings require uncached, comparable requests
+and accounting for fallback; fake-provider responses alone cannot establish
+quality or real billed savings.

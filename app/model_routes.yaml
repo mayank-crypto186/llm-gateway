@@ -10,3 +10,6 @@ groups:
     - {provider: gemini, model: gemini-3.6-flash}
     - {provider: gemini, model: gemini-3.8-flash}
     - {provider: groq, model: openai/gpt-oss-20b}
+  cheap-first:
+    - {provider: groq, model: openai/gpt-oss-20b}
+    - {provider: gemini, model: gemini-3.6-flash}

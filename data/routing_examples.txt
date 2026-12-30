@@ -1,0 +1,40 @@
+What is the capital of France?
+Translate good morning into Spanish.
+What is the opposite of generous?
+Name three primary colors.
+What does HTTP stand for?
+Who wrote Pride and Prejudice?
+How many minutes are in two hours?
+Give me a synonym for happy.
+Say hello in Hindi.
+What is the chemical symbol for oxygen?
+Convert 100 centimeters to meters.
+Define entropy in one sentence.
+What is the plural of analysis?
+List the days of the week.
+What is the largest planet in the solar system?
+Give three examples of renewable energy.
+What is the git command to show the current branch?
+Give a short definition of a database index.
+Explain what a cache is in one sentence.
+What is the difference between a byte and a bit?
+Write a function that parses a CSV file.
+Implement a thread-safe queue in Python.
+Debug a deadlock between two asynchronous workers.
+Compare TCP and UDP for a live video service.
+Analyze the impact of retry storms on a gateway.
+Derive the time complexity of merge sort.
+Calculate the probability of exactly three heads out of five tosses.
+Prove the sum of the first n odd integers is n squared.
+Explain step by step how distance-vector routing converges.
+Write an essay on the ethics of AI.
+Design a distributed cache that survives a regional outage.
+Find the integral of x squared from zero to three.
+Give a rigorous proof of the pigeonhole principle.
+Plan a zero-downtime PostgreSQL schema migration.
+Troubleshoot intermittent Redis connection failures.
+Optimize a slow SQL query with multiple joins.
+Review a contract for risks and ambiguous obligations.
+Explain the medical causes of a persistent cough.
+Describe security controls for API key rotation.
+Develop a fault-tolerant architecture for multiple LLM providers.

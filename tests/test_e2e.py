@@ -16,6 +16,7 @@ from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
 from app.breaker import BreakerConfig, InMemoryBreakerStore, State
 from app.router import build_router, load_router
+from app.routing import build_routing
 from app.pricing import build_prices, load_prices
 from app import pricing
 from datetime import date
@@ -35,8 +36,29 @@ E2E_ROUTES = {
         "e2e-chain": [
             {"provider": "gemini", "model": "gemini-e2e"},
             {"provider": "groq", "model": "llama-e2e"},
-        ]
+        ],
+        "e2e-groq-first": [
+            {"provider": "groq", "model": "llama-e2e"},
+            {"provider": "gemini", "model": "gemini-e2e"},
+        ],
     },
+}
+
+E2E_ROUTING = {
+    "routes": {
+        "auto-e2e": {
+            "default": "strong",
+            "tiers": {"cheap": "llama-e2e", "strong": "gemini-e2e"},
+            "rules": [
+                {"name": "short", "tier": "cheap", "when": {"max_chars": 50, "contains_none": ["code"]}}
+            ],
+        },
+        "auto-chain": {
+            "default": "strong",
+            "tiers": {"cheap": "e2e-groq-first", "strong": "e2e-chain"},
+            "rules": [{"name": "always-cheap", "tier": "cheap", "when": {"min_chars": 0}}],
+        },
+    }
 }
 
 E2E_PRICES = {
@@ -90,6 +112,7 @@ async def make_client(authenticated: bool):
     }
 
     app.state.router = build_router(E2E_ROUTES, {"groq", "gemini"})
+    app.state.routing = build_routing(E2E_ROUTING, app.state.router)
     app.state.prices = build_prices(E2E_PRICES, {"groq", "gemini"})
     app.state.usage_logger = RecordingUsageLogger()
     app.state.cache = None
@@ -106,6 +129,7 @@ async def make_client(authenticated: bool):
             yield client
 
     finally:
+        app.state.routing = None
         app.state.usage_logger = None
         app.state.cache = None
         app.dependency_overrides.clear()
@@ -546,6 +570,7 @@ async def test_models_matches_routing_config(client):
         "gemini-e2e",
         "llama-e2e",
         "e2e-chain",
+        "e2e-groq-first",
     }
 
     for model_id in ids:
@@ -1359,6 +1384,7 @@ async def test_shipped_model_listing_excludes_removed_models(
 
     assert ids == {
         "default",
+        "cheap-first",
         "gemini-3.6-flash",
         "gemini-3.8-flash",
         "openai/gpt-oss-20b",
@@ -2157,3 +2183,239 @@ async def test_semantic_hook_never_indexes_fallback(client, monkeypatch):
     assert result.headers["x-gateway-fallbacks"] == "1"
     assert not redis.data
     assert not backend.rows
+
+# ---------- routing rules ----------
+def routed(text, model="auto-e2e", **extra):
+    return {"model": model, "messages": messages(text), **extra}
+
+
+def mock_both(gemini_text="strong answer", groq_text="cheap answer"):
+    gemini = respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body(gemini_text))
+    )
+    groq = respx.post(f"{GROQ_BASE}/chat/completions").mock(
+        return_value=httpx.Response(200, json=groq_chat_body(groq_text))
+    )
+    return gemini, groq
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_short_simple_prompt_goes_to_the_cheap_tier(client):
+    gemini, groq = mock_both()
+    resp = await client.post(CHAT, json=routed("What is the capital of France?"))
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "cheap answer"
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == ("cheap", "short")
+    assert (resp.headers["x-gateway-provider"], resp.headers["x-gateway-model"]) == ("groq", "llama-e2e")
+    assert resp.headers["x-gateway-cost-usd"] == "0.0000050000"  # 4 * 0.5 / 1e6 + 3 * 1.0 / 1e6
+    assert groq.call_count == 1 and not gemini.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "text, rule",
+    [
+        ("Please write some code for me", "default"),  # a keyword sends it to the strong tier
+        ("a long question " * 5, "default"),  # too long for the short rule
+    ],
+)
+async def test_everything_else_goes_to_the_strong_tier(client, text, rule):
+    gemini, groq = mock_both()
+    resp = await client.post(CHAT, json=routed(text))
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "strong answer"
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == ("strong", rule)
+    assert resp.headers["x-gateway-provider"] == "gemini"
+    assert resp.headers["x-gateway-cost-usd"] == "0.0000130000"  # 5 * 1.0 / 1e6 + 2 * 4.0 / 1e6
+    assert gemini.call_count == 1 and not groq.called
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    "text, override, tier, provider",
+    [
+        ("What is the capital of France?", "strong", "strong", "gemini"),
+        ("Please write some code for me", "cheap", "cheap", "groq"),
+        ("What is the capital of France?", " STRONG ", "strong", "gemini"),
+    ],
+)
+async def test_the_route_header_overrides_the_rules(client, text, override, tier, provider):
+    mock_both()
+    resp = await client.post(CHAT, json=routed(text), headers={"X-Gateway-Route": override})
+    assert resp.status_code == 200
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == (tier, "override")
+    assert resp.headers["x-gateway-provider"] == provider
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_an_unknown_tier_is_a_400_that_lists_the_valid_ones(client):
+    gemini, groq = mock_both()
+    resp = await client.post(CHAT, json=routed("hi"), headers={"X-Gateway-Route": "nonsense-tier"})
+    assert resp.status_code == 400
+    error = resp.json()["error"]
+    assert (error["code"], error["type"]) == ("invalid_route_override", "invalid_request_error")
+    assert "cheap" in error["message"] and "strong" in error["message"]
+    assert "nonsense" not in error["message"]
+    assert not gemini.called and not groq.called
+    (record,) = logged()
+    assert (record.status, record.error_code, record.route_tier) == ("error", "invalid_route_override", None)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_model_named_directly_is_not_routed(client):
+    gemini, groq = mock_both()
+    resp = await client.post(
+        CHAT,
+        json={"model": "gemini-e2e", "messages": messages("hi")},
+        headers={"X-Gateway-Route": "cheap"},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["x-gateway-provider"] == "gemini" and not groq.called
+    assert "x-gateway-route-tier" not in resp.headers
+    (record,) = logged()
+    assert (record.route_tier, record.route_rule) == (None, None)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_routing_can_be_switched_off(client, monkeypatch):
+    monkeypatch.setattr(settings, "routing_enabled", False)
+    mock_both()
+    resp = await client.post(CHAT, json=routed("hi"), headers={"X-Gateway-Route": "cheap"})
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == ("strong", "disabled")
+    assert resp.headers["x-gateway-provider"] == "gemini"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_the_override_can_be_switched_off(client, monkeypatch):
+    monkeypatch.setattr(settings, "routing_allow_override", False)
+    mock_both()
+    resp = await client.post(CHAT, json=routed("hi"), headers={"X-Gateway-Route": "strong"})
+    assert resp.status_code == 200
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == ("cheap", "short")
+    bad = await client.post(CHAT, json=routed("hi"), headers={"X-Gateway-Route": "nonsense"})
+    assert bad.status_code == 200  # ignored entirely, not validated
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_the_decision_is_recorded_in_the_usage_log(client):
+    mock_both()
+    await client.post(CHAT, json=routed("What is the capital of France?"))
+    await client.post(CHAT, json=routed("Please write some code for me"))
+    cheap, strong = logged()
+    assert (cheap.route_tier, cheap.route_rule, cheap.provider) == ("cheap", "short", "groq")
+    assert (strong.route_tier, strong.route_rule, strong.provider) == ("strong", "default", "gemini")
+    assert (cheap.requested_model, strong.requested_model) == ("auto-e2e", "auto-e2e")
+    assert cheap.cost_usd < strong.cost_usd  # the point of routing
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_fallback_still_works_inside_a_tier(client):
+    respx.post(f"{GROQ_BASE}/chat/completions").mock(return_value=httpx.Response(503, json=_503))
+    respx.route(method="POST", path=f"{GEMINI_PATH}:generateContent").mock(
+        return_value=httpx.Response(200, json=gemini_chat_body("fallback answer"))
+    )
+    resp = await client.post(CHAT, json=routed("hi", model="auto-chain"))
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "fallback answer"
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == ("cheap", "always-cheap")
+    assert (resp.headers["x-gateway-provider"], resp.headers["x-gateway-fallbacks"]) == ("gemini", "1")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_streaming_requests_are_routed_too(client):
+    body = sse_body(gemini_event("Hel"), gemini_event("lo", "STOP"))
+    respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+        return_value=httpx.Response(200, content=body, headers=SSE_HEADERS)
+    )
+    resp = await client.post(CHAT, json=routed("Please write some code for me", stream=True))
+    assert resp.status_code == 200
+    assert (resp.headers["x-gateway-route-tier"], resp.headers["x-gateway-route-rule"]) == ("strong", "default")
+    (record,) = logged()
+    assert (record.streamed, record.route_tier) == (True, "strong")
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_the_cache_keeps_tiers_apart(client):
+    use_cache()
+    gemini, groq = mock_both()
+    body = {**routed("What is the capital of France?"), "temperature": 0}
+    strong = {"X-Gateway-Route": "strong"}
+
+    cheap_first = await client.post(CHAT, json=body)
+    strong_forced = await client.post(CHAT, json=body, headers=strong)
+    assert cheap_first.headers["x-gateway-cache"] == "MISS"
+    assert strong_forced.headers["x-gateway-cache"] == "MISS"  # not served the cheap answer
+    assert strong_forced.json()["choices"][0]["message"]["content"] == "strong answer"
+
+    cheap_again = await client.post(CHAT, json=body)
+    strong_again = await client.post(CHAT, json=body, headers=strong)
+    assert cheap_again.headers["x-gateway-cache"] == "HIT"
+    assert cheap_again.json()["choices"][0]["message"]["content"] == "cheap answer"
+    assert cheap_again.headers["x-gateway-route-tier"] == "cheap"  # route headers on hits too
+    assert strong_again.headers["x-gateway-cache"] == "HIT"
+    assert strong_again.json()["choices"][0]["message"]["content"] == "strong answer"
+    assert (groq.call_count, gemini.call_count) == (1, 1)
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("stream", [False, True])
+async def test_routing_without_usage_logger_or_cache(client, monkeypatch, stream):
+    monkeypatch.setattr(app.state, "usage_logger", None)
+    monkeypatch.setattr(app.state, "cache", None)
+    monkeypatch.setattr(app.state, "budget_tracker", None, raising=False)
+    if stream:
+        respx.route(method="POST", path=f"{GEMINI_PATH}:streamGenerateContent").mock(
+            return_value=httpx.Response(200, content=sse_body(gemini_event("Hi", "STOP")), headers=SSE_HEADERS)
+        )
+    else:
+        mock_both()
+    response = await client.post(CHAT, json=routed("write code", stream=stream))
+    assert response.status_code == 200
+    assert response.headers["x-gateway-route-tier"] == "strong"
+    assert response.headers["x-gateway-route-rule"] == "default"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_semantic_cache_tiers_are_isolated(client, monkeypatch):
+    from uuid import uuid4
+    from app.semantic import SemanticHook
+    from tests.helpers.semantic_stub import SemanticStub
+
+    use_cache()
+    backend = SemanticStub()
+    monkeypatch.setattr(app.state, "semantic", SemanticHook(backend), raising=False)
+    key = str(uuid4())
+    app.dependency_overrides[require_api_key] = lambda: types.SimpleNamespace(id=key)
+    gemini, groq = mock_both()
+    a = routed("first question", temperature=0)
+    b = routed("same question", temperature=0)
+    strong = {"X-Gateway-Route": "strong"}
+
+    first = await client.post(CHAT, json=a)
+    forced = await client.post(CHAT, json=b, headers=strong)
+    cheap_hit = await client.post(CHAT, json=b)
+    strong_hit = await client.post(CHAT, json=a, headers=strong)
+    assert [r.status_code for r in (first, forced, cheap_hit, strong_hit)] == [200] * 4
+    assert [r.headers["x-gateway-cache"] for r in (first, forced, cheap_hit, strong_hit)] == [
+        "MISS", "MISS", "HIT", "HIT"
+    ]
+    assert [r.headers.get("x-gateway-cache-match") for r in (cheap_hit, strong_hit)] == ["semantic", "semantic"]
+    assert cheap_hit.json()["choices"][0]["message"]["content"] == "cheap answer"
+    assert strong_hit.json()["choices"][0]["message"]["content"] == "strong answer"
+    assert (groq.call_count, gemini.call_count) == (1, 1)
+    assert len(backend.rows) == 2
+    assert [r.route_tier for r in logged()] == ["cheap", "strong", "cheap", "strong"]
+    assert [r.route_rule for r in logged()] == ["short", "override", "short", "override"]
+    assert all(r.requested_model == "auto-e2e" for r in logged())

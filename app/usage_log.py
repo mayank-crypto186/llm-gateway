@@ -79,15 +79,17 @@ END;
 $usage_constraints$;
 CREATE INDEX IF NOT EXISTS usage_logs_key_created_idx ON usage_logs (key_id, created_at);
 CREATE INDEX IF NOT EXISTS usage_logs_created_idx ON usage_logs (created_at);
+ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS route_tier TEXT;
+ALTER TABLE usage_logs ADD COLUMN IF NOT EXISTS route_rule TEXT;
 """
 
 INSERT_SQL = """
 INSERT INTO usage_logs (
     id, created_at, key_id, request_id, requested_model, provider, model, status,
     error_code, streamed, fallbacks, prompt_tokens, completion_tokens, total_tokens,
-    usage_source, cost_usd, latency_ms, cache_hit
+    usage_source, cost_usd, latency_ms, cache_hit, route_tier, route_rule
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20
 ) ON CONFLICT (id) DO NOTHING
 """
 
@@ -121,6 +123,8 @@ class UsageRecord:
     cache_hit: bool = False
     id: uuid.UUID = field(default_factory=uuid.uuid4)
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    route_tier: str | None = None
+    route_rule: str | None = None
 
     def __post_init__(self) -> None:
         # PostgreSQL stores these fields in signed 32-bit INTEGER columns.
@@ -151,6 +155,8 @@ class UsageRecord:
             self.cost_usd,
             self.latency_ms,
             self.cache_hit,
+            self.route_tier,
+            self.route_rule,
         )
 
 
@@ -165,6 +171,8 @@ class UsageContext:
     request_id: str | None = None
     streamed: bool = False
     logged: bool = False  # exactly one record per request
+    route_tier: str | None = None
+    route_rule: str | None = None
 
 
 def elapsed_ms(started: float) -> int:
@@ -206,6 +214,8 @@ def build_record(
         cost_usd=cost,
         latency_ms=elapsed_ms(ctx.started),
         cache_hit=cache_hit,
+        route_tier=ctx.route_tier,
+        route_rule=ctx.route_rule,
     )
 
 

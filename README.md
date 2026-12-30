@@ -223,6 +223,47 @@ curl http://localhost:8000/v1/models \
   -H "Authorization: Bearer YOUR_GATEWAY_API_KEY"
 ```
 
+### Intelligent routing (Week 4 Day 5)
+
+Send `"model": "auto"` for deterministic cheap/strong routing. Short,
+simple requests select the Groq-first `cheap-first` group; unmatched
+requests use the strong/default group. Successful replies identify the
+decision in `X-Gateway-Route-Tier` and `X-Gateway-Route-Rule`, alongside
+the actual serving model/provider and settled cost. Override an `auto`
+request with `X-Gateway-Route: cheap` or `strong`. Cache entries and
+usage metadata are separated by tier. Production semantic reuse stays disabled.
+
+Inspect the rules without provider calls:
+
+```bash
+python -m scripts.route_check --explain "What is the capital of France?"
+python -m scripts.route_check --file data/routing_examples.txt
+```
+
+The bundled 40-prompt heuristic check is not a model-quality or live cost
+benchmark. See [routing contracts](docs/contracts.md#routing-rules-week-4-day-5).
+
+#### Routing verification
+
+The routing policy was evaluated against 40 synthetic prompts.
+The refined policy classified 19 prompts as cheap and 21 as strong.
+
+Live fake-provider verification confirmed automatic routing,
+client overrides, streaming headers and tier-aware caching.
+
+| Tier | Simulated request cost (USD) |
+|---|---:|
+| Cheap | 0.0000029900 |
+| Strong | 0.0000240000 |
+
+The comparable cheap request demonstrated an 87.54% simulated
+cost reduction. These results validate gateway pricing and
+accounting, not actual provider charges or response quality.
+
+Full regression: 1,940 passed, 0 failed, 0 skipped.
+
+Production semantic-cache reuse remains disabled.
+
 ### Chat Completion
 
 This live example uses `openai/gpt-oss-20b` and requires a Groq API key.
@@ -515,6 +556,8 @@ management, not global environment variables.
 | `BREAKER_ENABLED`, `BREAKER_FAILURE_THRESHOLD` | true, 5 failures |
 | `BREAKER_COOLDOWN_SECONDS`, `BREAKER_PROBE_LEASE_SECONDS` | 30 and 90 seconds |
 | `MODEL_ROUTES_PATH`, `PRICES_PATH` | Empty: use shipped YAML files |
+| `ROUTING_RULES_PATH` | Empty: use app/routing_rules.yaml |
+| `ROUTING_ENABLED`, `ROUTING_ALLOW_OVERRIDE` | true; false uses default tier / ignores override respectively |
 | `BUDGET_FAIL_OPEN` | true; false rejects unavailable required budget checks |
 | `TOKEN_ENCODING` | `cl100k_base`; empty uses the character heuristic |
 | `USAGE_LOG_ENABLED` | true |

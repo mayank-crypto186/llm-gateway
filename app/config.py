@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     # Path to the model routing YAML. Empty means app/model_routes.yaml.
     model_routes_path: str = ""
 
+    # Routing rules (app/routing_rules.yaml): pick a model tier from the content of a request.
+    routing_rules_path: str = ""  # empty means app/routing_rules.yaml
+    routing_enabled: bool = True  # false: a routed model always uses its default tier
+    routing_allow_override: bool = True  # honour the X-Gateway-Route request header
+
     # Circuit breaker
     breaker_enabled: bool = True
     breaker_failure_threshold: int = 5
