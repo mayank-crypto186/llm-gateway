@@ -12,6 +12,7 @@ from redis.asyncio import Redis
 from starlette.datastructures import State
 
 from app import main, pricing
+from app.routing import build_routing
 from app.budget import BudgetTracker
 from app.pricing import PriceTable
 from app.providers.base import ProviderError
@@ -53,6 +54,7 @@ async def gateway(monkeypatch, fake_pool, valid_key, auth_headers, request):
     monkeypatch.setattr(main, "GroqProvider", lambda: secondary)
     monkeypatch.setattr(main, "GeminiProvider", lambda: primary)
     monkeypatch.setattr(main, "load_router", lambda _: router)
+    monkeypatch.setattr(main, "load_routing", lambda router: build_routing({}, router))
     monkeypatch.setattr(main.settings, "redis_url", "redis://fake")
     monkeypatch.setattr(main.settings, "budget_fail_open", getattr(request, "param", True))
     monkeypatch.setattr(main.settings, "retry_max_retries", 1)

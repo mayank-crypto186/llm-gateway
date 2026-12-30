@@ -1,0 +1,61 @@
+# Routing rules: choose a model tier from the content of a request.
+# See docs/contracts.md (Routing rules).
+#
+# A client sends the routed model name ("auto") instead of a model. The first rule whose
+# conditions ALL hold picks the tier; if none does, the route's default tier is used. The
+# default is the strong tier, so a request only goes to the cheap tier when a rule says it is simple.
+#
+# Conditions:
+#   max_chars / min_chars          total characters of all message text
+#   max_messages / min_messages    number of messages in the conversation
+#   contains_any / contains_none   words or phrases in the LAST USER MESSAGE (lowercase substring
+#                                  match: "analy" matches analyse, analysis, analyze).
+#                                  Quote the YAML words no, yes, on and off.
+#   code_block                     true/false: a ``` code fence appears in the conversation
+#   non_text                       true/false: a message has non-text content (images...)
+#   has_system                     true/false: there is a system message
+#
+# A tier points at a model or group from model_routes.yaml. Try your rules on real prompts with:
+#   python -m scripts.route_check --file prompts.txt
+routes:
+  auto:
+    default: strong
+    tiers:
+      cheap: cheap-first
+      strong: default
+    rules:
+      - name: short-and-simple
+        tier: cheap
+        when:
+          max_chars: 600
+          max_messages: 4
+          code_block: false
+          non_text: false
+          contains_none:
+            - code
+            - function
+            - implement
+            - debug
+            - algorithm
+            - analy
+            - prove
+            - derive
+            - step by step
+            - compare
+            - essay
+            - legal
+            - medical
+            - diagnos
+            - calculate
+            - equation
+            # Tightened after inspecting the bundled 40-prompt sample.
+            - design
+            - integral
+            - proof
+            - migration
+            - troubleshoot
+            - optimiz
+            - optimis
+            - contract
+            - security
+            - architecture

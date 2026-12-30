@@ -315,3 +315,21 @@ def test_no_usage_logger_means_nothing_is_logged():
     ctx = UsageContext(key_id="k", requested_model="m", started=time.monotonic())
     submit(SimpleNamespace(), ctx, rec())
     assert ctx.logged is False
+
+def test_route_decisions_are_recorded():
+    ctx = UsageContext(key_id="k", requested_model="auto", started=time.monotonic())
+    ctx.route_tier, ctx.route_rule = "cheap", "short-and-simple"
+    record = build_record(ctx, status="ok", provider="groq", model="llama-3.1-8b-instant")
+    assert (record.route_tier, record.route_rule) == ("cheap", "short-and-simple")
+    assert record.as_row()[-2:] == ("cheap", "short-and-simple")
+    plain = build_record(UsageContext(key_id="k", requested_model="m", started=time.monotonic()), status="ok")
+    assert (plain.route_tier, plain.route_rule) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_the_routing_columns_are_added_to_an_existing_table():
+    pool = FakePool()
+    await ensure_schema(pool)
+    schema = [sql for sql, _ in pool.executed][1]
+    assert "ADD COLUMN IF NOT EXISTS route_tier TEXT" in schema
+    assert "ADD COLUMN IF NOT EXISTS route_rule TEXT" in schema

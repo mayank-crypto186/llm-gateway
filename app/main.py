@@ -28,6 +28,7 @@ from app.ratelimit import FailOpenRateLimiter, TokenBucketLimiter
 from app.ratelimit_middleware import RateLimitHeadersMiddleware
 from app.resilience import call_with_fallback
 from app.router import load_router
+from app.routing import apply_route_headers, load_routing, route_request
 from app.routes_models import router as models_router
 from app.routes_status import router as status_router
 from app.schemas import ChatCompletionRequest, ChatCompletionResponse
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
         app.state.usage_logger = None
         app.state.cache = None
         app.state.semantic = None
+        app.state.routing = None
         app.state.loadtest_fake_only = False
 
         # An absent Redis attribute denotes an unconfigured client.
@@ -144,6 +146,8 @@ async def lifespan(app: FastAPI):
         app.state.router = load_router(
             set(app.state.providers)
         )
+        app.state.routing = load_routing(app.state.router)
+        cleanup.callback(setattr, app.state, "routing", None)
 
         # Load and validate model pricing configuration.
         app.state.prices = load_prices(
@@ -256,10 +260,25 @@ async def chat_completions(
         request.state.usage_ctx = ctx
 
     providers = request.app.state.providers
-    targets = request.app.state.router.resolve(req.model)
+    routed = route_request(
+        request.app.state,
+        req,
+        override=request.headers.get("x-gateway-route") if settings.routing_allow_override else None,
+        enabled=settings.routing_enabled,
+    )
+    targets = routed.targets
+    if ctx is not None:
+        ctx.route_tier, ctx.route_rule = routed.tier, routed.rule
+    apply_route_headers(response, routed)
+    # Only cache identity changes; provider requests retain the original request
+    # and the resolved serving model, and usage retains the client's model name.
+    cache_req = (
+        req.model_copy(update={"model": routed.cache_model})
+        if routed.tier is not None else req
+    )
 
     if req.stream:
-        return await stream_response(
+        streaming = await stream_response(
             providers,
             targets,
             req,
@@ -280,6 +299,8 @@ async def chat_completions(
                 else None
             ),
         )
+        apply_route_headers(streaming, routed)
+        return streaming
 
     async def tracked_chat(target):
         async with request.app.state.health.track(target.provider):
@@ -299,12 +320,12 @@ async def chat_completions(
             rules = parse_cache_control(request.headers.get("x-gateway-cache-control"))
         except CacheControlError as exc:
             raise ProviderError(400, "invalid_cache_control", str(exc), False) from exc
-        lookup = await cache.lookup(req, ctx.key_id, rules)
+        lookup = await cache.lookup(cache_req, ctx.key_id, rules)
         apply_cache_headers(response, lookup)
         if lookup.entry is not None:
             return serve_cache_hit(request, response, ctx, lookup.entry)
         if semantic is not None:
-            sem = await semantic.lookup(cache, req, ctx.key_id, rules, lookup)
+            sem = await semantic.lookup(cache, cache_req, ctx.key_id, rules, lookup)
             apply_semantic_headers(response, sem)
             if sem.entry is not None:
                 return serve_cache_hit(

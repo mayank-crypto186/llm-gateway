@@ -644,3 +644,95 @@ Known limitations:
   initialization remain future work.
 - [Offline threshold tuning](semantic_cache_tuning.md) now supports DEV selection,
   fixed TEST evaluation and score replay. Production semantic reuse stays disabled.
+
+### Week 4 Day 5 — Person A: Intelligent routing rules
+
+- [x] Implement deterministic routed alias and cheap/strong groups.
+- [x] Add validated YAML policy, client override and operator switches.
+- [x] Integrate response headers, usage-log fields and tier-aware cache identities.
+- [x] Add offline CLI and regression tests.
+- [x] Tune rules on bundled 40 synthetic prompts: 19 cheap, 21 strong.
+- [x] Offline regression: 1,891 passed, 49 database-dependent tests skipped.
+- [x] Python compilation and Pyflakes checks passed.
+- [ ] Complete PostgreSQL/pgvector-backed regression suite on the local test stack.
+- [ ] Verify fake-provider live routing, streaming, cache, and usage rows.
+- [ ] Record actual provider comparison or explicitly note that it was not run.
+- [ ] Complete integration with latest main and teammate review.
+
+### Week 4 Day 5 — Person A: Intelligent routing rules
+
+Verification recorded on 2026-12-30.
+
+- [x] Implemented deterministic `auto` model routing.
+- [x] Implemented cheap and strong routing tiers.
+- [x] Added validated YAML routing policy.
+- [x] Added ordered rule matching and request feature extraction.
+- [x] Added configurable client routing overrides.
+- [x] Added routing enablement and override settings.
+- [x] Preserved existing provider retry and fallback behavior.
+- [x] Integrated routing response headers.
+- [x] Added route_tier and route_rule usage-log fields.
+- [x] Implemented idempotent PostgreSQL schema upgrades.
+- [x] Preserved originally requested model identity.
+- [x] Preserved direct-model routing behavior.
+- [x] Implemented tier-aware exact and semantic cache identities.
+- [x] Preserved authentication, rate limiting and budget enforcement.
+- [x] Kept production semantic-cache reuse disabled.
+- [x] Added offline routing evaluation CLI.
+- [x] Added a 40-prompt synthetic routing dataset.
+- [x] Initial distribution: 28 cheap, 12 strong.
+- [x] Refined distribution: 19 cheap, 21 strong.
+- [x] Python compilation, Pyflakes and dependency checks passed.
+- [x] Focused regression: 360 passed in 91.65 seconds.
+- [x] Real PostgreSQL routing schema migration test passed.
+- [x] Combined PostgreSQL/pgvector suite: 133 passed.
+- [x] Canonical held-out dataset integrity preserved.
+- [x] Embedding and evaluation regression: 243 passed.
+- [x] Full regression: 1,940 passed, 0 failed,
+      0 skipped in 270.37 seconds.
+- [x] Three existing dependency deprecation warnings documented.
+- [x] Docker test-stage build passed.
+- [x] Gateway and fake-provider Docker builds passed.
+- [x] PostgreSQL, Redis and fake-provider health verified.
+- [x] Fake-only preflight passed for both routing groups.
+- [x] Automatic cheap and strong routing verified.
+- [x] Forced cheap and strong overrides verified.
+- [x] Invalid routing override rejected with HTTP 400.
+- [x] Direct-model routing bypass verified.
+- [x] Streaming routing headers verified.
+- [x] Tier-aware cache sequence: MISS, MISS, HIT, HIT.
+- [x] Both cache hits incurred zero cost.
+- [x] Exactly eight fake-provider calls recorded.
+- [x] PostgreSQL usage logging verified.
+- [x] Recorded 10 successful requests and one rejected request.
+- [x] Recorded four cheap, five strong and one direct request.
+- [x] Streaming usage settlement verified.
+- [x] Temporary test API key revoked.
+- [x] Latest main integrated at the time of verification.
+- [ ] Final staged changes review.
+- [ ] PR opened and teammate approval obtained.
+- [ ] PR merged into main.
+
+#### Simulated cost comparison
+
+| Tier | Provider | Model | Cost (USD) |
+|---|---|---|---:|
+| Cheap | Groq | openai/gpt-oss-20b | 0.0000029900 |
+| Strong | Gemini | gemini-3.6-flash | 0.0000240000 |
+
+- Simulated cost reduction: 87.54%.
+- Both comparable requests recorded 12 total tokens.
+- Both cache hits recorded zero cost.
+- Streaming usage settled at $0.0000322500.
+
+#### Known limitations
+
+- Routing uses deterministic English-language heuristics,
+  not a trained complexity classifier.
+- The 40-prompt tuning dataset is synthetic and does not
+  establish independent routing accuracy.
+- Fake-provider tests validate configured pricing and
+  accounting, not actual provider charges or answer quality.
+- Tier selection does not guarantee the serving provider
+  because fallback routing remains available.
+- Production semantic-cache reuse remains disabled.
