@@ -5,15 +5,14 @@ import uuid
 import httpx
 
 from app.config import settings
+from app.provider_keys import KeyPool
+from app.providers.pooled import PooledProvider
 from app.providers.base import (
-    Provider,
     ProviderError,
     error_from_httpx,
-    error_from_status,
     extract_error_message,
     iter_response_lines,
     make_timeout,
-    parse_retry_after,
 )
 from app.schemas import (
     ChatCompletionChunk,
@@ -197,7 +196,7 @@ def parse_response(
             raise ProviderError(
                 400,
                 "content_blocked",
-                f"Prompt blocked by provider: {block}",
+                "Prompt blocked by provider",
                 False,
                 provider="gemini",
             )
@@ -336,7 +335,7 @@ def usage_from_metadata(meta) -> Usage | None:
     )
 
 
-class GeminiProvider(Provider):
+class GeminiProvider(PooledProvider):
     name = "gemini"
 
     def __init__(
@@ -344,11 +343,9 @@ class GeminiProvider(Provider):
         api_key: str | None = None,
         base_url: str | None = None,
         client: httpx.AsyncClient | None = None,
+        *, key_pool: KeyPool | None = None,
     ):
-        self.api_key = (
-            api_key or settings.gemini_api_key
-        )
-
+        super().__init__(api_key, key_pool)
         self.base_url = (
             base_url or settings.gemini_base_url
         ).rstrip("/")
@@ -360,46 +357,68 @@ class GeminiProvider(Provider):
             )
         )
 
-    def _headers(self) -> dict:
+    def _headers(self, secret: str) -> dict:
         return {
-            "x-goog-api-key": self.api_key,
+            "x-goog-api-key": secret,
             "Content-Type": "application/json",
         }
 
-    def _to_error(
-        self,
-        resp: httpx.Response,
-    ) -> ProviderError:
+    @staticmethod
+    def _key_error(resp: httpx.Response) -> tuple[bool, bool]:
+        """Return (auth fallback, confirmed invalid credential) for a Gemini 400."""
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        error = body.get("error") if isinstance(body, dict) else None
+        error = error if isinstance(error, dict) else {}
+        message = error.get("message")
+        explicit = isinstance(message, str) and message.strip().casefold() in {
+            "api key not valid. please pass a valid api key.",
+            "api key not valid", "invalid api key", "invalid api key.",
+        }
+        details = error.get("details")
+        details = details if isinstance(details, list) else []
+        # Untyped or contradictory reasons can guide fallback, never quarantine.
+        reported = False
+        consistent = True
+        for item in details:
+            if not isinstance(item, dict):
+                consistent = False
+                continue
+            kind = item.get("@type")
+            invalid = item.get("reason") == "API_KEY_INVALID"
+            reported |= invalid
+            if kind == "type.googleapis.com/google.rpc.ErrorInfo":
+                consistent &= invalid
+            elif "reason" in item or kind not in (
+                "type.googleapis.com/google.rpc.LocalizedMessage",
+                "type.googleapis.com/google.rpc.Help",
+            ):
+                consistent = False
+        confirmed = explicit or (reported and consistent)
+        return confirmed or reported or "api key" in extract_error_message(resp).lower(), confirmed
 
-        message = extract_error_message(resp)
-
-        # Gemini reports a bad key as a 400 rather than a 401.
-        if (
-            resp.status_code == 400
-            and "api key" in message.lower()
-        ):
-            return ProviderError(
-                502,
-                "provider_auth_error",
-                message,
-                False,
-                self.name,
-                400,
+    async def _check_response(self, lease, resp: httpx.Response):
+        if resp.status_code != 400:
+            return await super()._check_response(lease, resp)
+        await resp.aread()
+        auth_error, invalid = self._key_error(resp)
+        if invalid:
+            await lease.mark_invalid()
+        if auth_error:
+            raise ProviderError(
+                502, "provider_auth_error", "Provider credential rejected",
+                False, self.name, 400,
             )
-
-        return error_from_status(
-            self.name,
-            resp.status_code,
-            message,
-            parse_retry_after(resp),
-        )
+        raise self._to_error(resp)
 
     async def chat(
         self,
         req: ChatCompletionRequest,
     ) -> ChatCompletionResponse:
 
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500,
                 "missing_api_key",
@@ -430,20 +449,12 @@ class GeminiProvider(Provider):
         )
 
         try:
-            resp = await self.client.post(
-                url,
-                json=payload,
-                headers=self._headers(),
-            )
-
+            resp = await self._post(url, payload)
         except httpx.RequestError as e:
             raise error_from_httpx(
                 self.name,
                 e,
-            ) from e
-
-        if resp.status_code != 200:
-            raise self._to_error(resp)
+            ) from None
 
         try:
             return parse_response(
@@ -455,7 +466,7 @@ class GeminiProvider(Provider):
             # Preserve existing normalized provider errors.
             raise
 
-        except ValueError as e:
+        except ValueError:
             # Includes Pydantic validation errors and malformed JSON.
             raise ProviderError(
                 502,
@@ -463,7 +474,7 @@ class GeminiProvider(Provider):
                 "Gemini returned an invalid completion response",
                 False,
                 provider=self.name,
-            ) from e
+            ) from None
 
     async def stream(
         self,
@@ -471,7 +482,7 @@ class GeminiProvider(Provider):
     ):
         """Yield OpenAI-format chunks from Gemini's SSE stream."""
 
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500,
                 "missing_api_key",
@@ -524,20 +535,18 @@ class GeminiProvider(Provider):
         latest_usage: Usage | None = None
 
         try:
-            async with self.client.stream(
+            async with self._lease() as lease, self.client.stream(
                 "POST",
                 url,
                 params={"alt": "sse"},
                 json=payload,
-                headers=self._headers(),
+                headers=self._headers(lease.key.secret),
                 timeout=make_timeout(
                     settings.provider_stream_read_timeout
                 ),
             ) as resp:
 
-                if resp.status_code != 200:
-                    await resp.aread()
-                    raise self._to_error(resp)
+                await self._check_response(lease, resp)
 
                 lines = iter_response_lines(resp)
 
@@ -583,7 +592,7 @@ class GeminiProvider(Provider):
                                 raise ProviderError(
                                     400,
                                     "content_blocked",
-                                    f"Prompt blocked by provider: {block}",
+                                    "Prompt blocked by provider",
                                     False,
                                     self.name,
                                 )
@@ -676,30 +685,13 @@ class GeminiProvider(Provider):
             raise error_from_httpx(
                 self.name,
                 e,
-            ) from e
+            ) from None
 
-        except ValueError as e:
+        except ValueError:
             raise ProviderError(
                 502,
                 "invalid_stream_data",
                 "Unreadable stream data",
                 False,
                 self.name,
-            ) from e
-
-    async def health(self) -> bool:
-        try:
-            resp = await self.client.get(
-                f"{self.base_url}/models",
-                params={"pageSize": 1},
-                headers=self._headers(),
-                timeout=5.0,
-            )
-
-            return resp.status_code == 200
-
-        except httpx.RequestError:
-            return False
-
-    async def aclose(self) -> None:
-        await self.client.aclose()
+            ) from None

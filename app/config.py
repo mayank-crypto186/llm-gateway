@@ -3,8 +3,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import Literal
 
 class Settings(BaseSettings):
-    groq_api_key: str = ""
-    gemini_api_key: str = ""
+    groq_api_key: str = Field(default="", repr=False)
+    gemini_api_key: str = Field(default="", repr=False)
+    groq_api_keys: str | None = Field(default=None, repr=False)
+    gemini_api_keys: str | None = Field(default=None, repr=False)
+    groq_key_rpm: int | None = Field(default=None, gt=0, le=2**31 - 1)
+    gemini_key_rpm: int | None = Field(default=None, gt=0, le=2**31 - 1)
+    provider_key_strategy: Literal["least_loaded", "round_robin"] = "least_loaded"
     database_url: str = ""
     redis_url: str = "redis://localhost:6379/0"
     budget_fail_open: bool = True

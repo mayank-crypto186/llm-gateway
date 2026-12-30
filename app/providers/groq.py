@@ -5,11 +5,11 @@ import httpx
 from pydantic import ValidationError
 
 from app.config import settings
+from app.provider_keys import KeyPool
+from app.providers.pooled import PooledProvider
 from app.providers.base import (
-    Provider,
     ProviderError,
     error_from_httpx,
-    error_from_response,
     iter_response_lines,
     make_timeout,
 )
@@ -51,7 +51,7 @@ def _stream_chunk(data: str) -> ChatCompletionChunk:
     return chunk
 
 
-class GroqProvider(Provider):
+class GroqProvider(PooledProvider):
     name = "groq"
 
     def __init__(
@@ -59,20 +59,21 @@ class GroqProvider(Provider):
         api_key: str | None = None,
         base_url: str | None = None,
         client: httpx.AsyncClient | None = None,
+        *, key_pool: KeyPool | None = None,
     ):
-        self.api_key = api_key or settings.groq_api_key
+        super().__init__(api_key, key_pool)
         self.base_url = (base_url or settings.groq_base_url).rstrip("/")
         # One shared client = connection reuse. Timeouts come from settings.
         self.client = client or httpx.AsyncClient(timeout=make_timeout())
 
-    def _headers(self) -> dict:
+    def _headers(self, secret: str) -> dict:
         return {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
         }
 
     async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500, "missing_api_key", "GROQ_API_KEY is not set", False, self.name
             )
@@ -81,33 +82,24 @@ class GroqProvider(Provider):
         payload["stream"] = False
 
         try:
-            resp = await self.client.post(
-                f"{self.base_url}/chat/completions",
-                json=payload,
-                headers=self._headers(),
-            )
+            resp = await self._post(f"{self.base_url}/chat/completions", payload)
         except httpx.RequestError as e:
-            raise error_from_httpx(self.name, e) from e
+            raise error_from_httpx(self.name, e) from None
 
-        if resp.status_code != 200:
-            raise error_from_response(self.name, resp)
-
-        # OpenAI-compatible providers already return the OpenAI format;
-        # extra fields are ignored by the Pydantic model.
         try:
             return ChatCompletionResponse.model_validate(resp.json())
-        except (ValidationError, ValueError) as exc:
+        except (ValidationError, ValueError):
             raise ProviderError(
                 502,
                 "provider_error",
                 "Groq returned an invalid completion response",
                 False,
                 provider=self.name,
-            ) from exc
+            ) from None
 
     async def stream(self, req: ChatCompletionRequest):
         """Yield OpenAI-format chunks from an OpenAI-compatible streaming API."""
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500, "missing_api_key", "GROQ_API_KEY is not set", False, self.name
             )
@@ -118,16 +110,14 @@ class GroqProvider(Provider):
         try:
             # `async with` guarantees the upstream connection is closed when
             # this generator finishes, fails, or is closed by a disconnect.
-            async with self.client.stream(
+            async with self._lease() as lease, self.client.stream(
                 "POST",
                 f"{self.base_url}/chat/completions",
                 json=payload,
-                headers=self._headers(),
+                headers=self._headers(lease.key.secret),
                 timeout=make_timeout(settings.provider_stream_read_timeout),
             ) as resp:
-                if resp.status_code != 200:
-                    await resp.aread()  # body is needed to build the error
-                    raise error_from_response(self.name, resp)
+                await self._check_response(lease, resp)
 
                 done = False
                 lines = iter_response_lines(resp)
@@ -153,24 +143,12 @@ class GroqProvider(Provider):
                         self.name,
                     )
         except httpx.RequestError as e:
-            raise error_from_httpx(self.name, e) from e
-        except ValueError as e:
+            raise error_from_httpx(self.name, e) from None
+        except ValueError:
             raise ProviderError(
                 502,
                 "invalid_stream_data",
                 "Unreadable stream data",
                 False,
                 self.name,
-            ) from e
-
-    async def health(self) -> bool:
-        try:
-            resp = await self.client.get(
-                f"{self.base_url}/models", headers=self._headers(), timeout=5.0
-            )
-            return resp.status_code == 200
-        except httpx.RequestError:
-            return False
-
-    async def aclose(self) -> None:
-        await self.client.aclose()
+            ) from None

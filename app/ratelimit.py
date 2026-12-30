@@ -7,7 +7,7 @@ from uuid import UUID
 from redis import exceptions as redis_errors
 from redis.asyncio import Redis
 
-from app.redis_client import ratelimit_key
+from app.redis_client import provider_ratelimit_key, ratelimit_key
 
 log = logging.getLogger("gateway.ratelimit")
 
@@ -84,6 +84,12 @@ class TokenBucketLimiter:
         self, api_key_id: str | UUID, limit_per_min: int, burst: int | None = None, cost: int = 1
     ) -> RateLimitDecision:
         """Charge one request, allowing a full minute's burst by default."""
+        return await self._charge(ratelimit_key(api_key_id), limit_per_min, burst, cost)
+
+    async def check_provider(self, provider: str, key_id: str, rpm: int) -> RateLimitDecision:
+        return await self._charge(provider_ratelimit_key(provider, key_id), rpm, None, 1)
+
+    async def _charge(self, bucket: str, limit_per_min: int, burst: int | None, cost: int) -> RateLimitDecision:
         capacity = limit_per_min if burst is None else burst
         for name, value in (("limit_per_min", limit_per_min), ("burst", capacity), ("cost", cost)):
             if type(value) is not int or value <= 0:
@@ -94,7 +100,7 @@ class TokenBucketLimiter:
             raise ValueError("cost exceeds bucket capacity")
 
         result = await self._script(
-            keys=[ratelimit_key(api_key_id)],
+            keys=[bucket],
             args=[capacity, limit_per_min, cost, _MAX_ROLLBACK_MS, _MAX_INPUT * 60000],
         )
         if not isinstance(result, (list, tuple)) or len(result) != 5 or any(

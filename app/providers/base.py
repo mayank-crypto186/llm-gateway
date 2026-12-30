@@ -18,6 +18,7 @@ FALLBACK_CODES = {
     "provider_auth_error",
     "missing_api_key",
     "provider_circuit_open",
+    "provider_keys_unavailable",
 }
 
 # Failures that reflect provider health even though retrying them may not help.
