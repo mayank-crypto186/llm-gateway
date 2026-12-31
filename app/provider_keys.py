@@ -11,10 +11,11 @@ import re
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from uuid import uuid4
 
 from redis import exceptions as redis_errors
 
-from app.redis_client import keycooldown_key
+from app.redis_client import keycooldown_key, provider_ratelimit_key
 
 log = logging.getLogger("gateway.provider_keys")
 
@@ -30,6 +31,52 @@ if ttl == -2 or (ttl >= 0 and ttl < tonumber(ARGV[1])) then
 end
 return 1
 """
+
+
+class RpmUnavailable(Exception):
+    """Provider quota enforcement could not establish admission."""
+
+
+def _rpm_failure(exc: Exception) -> RpmUnavailable:
+    if isinstance(exc, (redis_errors.AuthenticationError, redis_errors.AuthorizationError,
+                        redis_errors.NoPermissionError)):
+        reason = "access denied"
+    elif isinstance(exc, (redis_errors.ConnectionError, redis_errors.TimeoutError, ConnectionError, TimeoutError)):
+        reason = "connection unavailable"
+    else:
+        reason = "configuration or script failure"
+    log.error("Provider RPM check failed: %s", reason)
+    return RpmUnavailable("Provider RPM check failed: " + reason)
+
+
+# One atomic script. Preflight expiry and deletion on an absent probe key:
+# Redis does not roll back earlier writes when a later ACL check fails.
+_RPM_PROBE = """
+if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+local clock = redis.call('TIME')
+redis.call('HMGET', KEYS[1], 'units', 'ts')
+redis.call('EXPIRE', KEYS[1], 10)
+redis.call('DEL', KEYS[1])
+redis.call('HSET', KEYS[1], 'units', '1', 'ts', clock[1])
+local expiry = redis.pcall('EXPIRE', KEYS[1], 10)
+local ttl = redis.pcall('PTTL', KEYS[1])
+local removed = redis.call('DEL', KEYS[1])
+if expiry ~= 1 or type(ttl) ~= 'number' or ttl <= 0 then return 0 end
+return removed
+"""
+
+
+async def verify_rpm_redis(redis, provider: str) -> None:
+    """Exercise the admission commands without charging a credential."""
+    token = "probe:" + uuid4().hex
+    try:
+        probe = redis.register_script(_RPM_PROBE)
+        if not callable(probe) or await probe(keys=[provider_ratelimit_key(provider, token)]) != 1:
+            raise ValueError("Invalid Redis script capability")
+        if await redis.pttl(keycooldown_key(provider, token)) != -2:
+            raise ValueError("Invalid Redis cooldown probe")
+    except _REDIS_ERRORS + (AttributeError, TypeError, ValueError) as exc:
+        raise _rpm_failure(exc) from None
 
 
 class NoKeyAvailable(Exception):
@@ -107,6 +154,40 @@ class KeyLease:
         await self._pool._start_cooldown(self.key, INVALID_KEY_COOLDOWN_S)
 
 
+class PoolAvailability:
+    """Live health view. Holds only display IDs, deadlines and the pool clock.
+
+    Health reads are synchronous and never refresh Redis or decide admission.
+    """
+
+    def __init__(self, ids, clock):
+        self._ids = tuple(ids)
+        self._clock = clock
+        self.cooldowns: dict[str, float] = {}
+        self.persistent: dict[str, object] = {}
+        self.rpm_until: dict[str, float] = {}
+        self._rpm_turns: dict[str, int] = {}
+
+    def record_rpm(self, key_id: str, turn: int, until: float | None) -> None:
+        """Order completed predictions by reservation, even after recovery."""
+        if turn <= self._rpm_turns.get(key_id, 0):
+            return
+        self._rpm_turns[key_id] = turn
+        if until is None:
+            self.rpm_until.pop(key_id, None)
+        else:
+            self.rpm_until[key_id] = until
+
+    def wait_s(self, *, include_rpm: bool = True) -> float:
+        now = self._clock()
+        earliest = min(
+            (max(self.cooldowns.get(k, now), self.rpm_until.get(k, now) if include_rpm else now)
+             for k in self._ids if k not in self.persistent),
+            default=math.inf,
+        )
+        return max(0.0, earliest - now)
+
+
 class KeyPool:
     def __init__(self, provider: str, keys: list[ProviderKey], strategy: str = "least_loaded", redis=None,
                  limiter=None, clock=time.monotonic):
@@ -121,8 +202,9 @@ class KeyPool:
         self.provider, self.keys, self.strategy = provider, list(keys), strategy
         self._redis, self._limiter, self._clock = redis, limiter, clock
         self._in_flight = {k.id: 0 for k in keys}
-        self._local_cooldown: dict[str, float] = {}          # key id -> clock() time it is usable again
-        self._persistent: dict[str, object] = {}  # key id -> latest quarantine observation
+        self.availability = PoolAvailability(self._in_flight, clock)
+        self._local_cooldown = self.availability.cooldowns
+        self._persistent = self.availability.persistent
         self._stats = {k.id: {"requests": 0, "rate_limited": 0, "invalid": 0} for k in keys}
         self._sequence = 0
         self._last_admitted = {k.id: 0 for k in keys}
@@ -131,6 +213,10 @@ class KeyPool:
     def bind_redis(self, redis, limiter):
         """Borrow the gateway client for this lifespan without owning its shutdown."""
         self._redis, self._limiter = redis, limiter
+
+    def cooldown_wait_s(self) -> float:
+        """Earliest local eligibility, or infinity until persistent quarantine clears."""
+        return self.availability.wait_s(include_rpm=False)
 
     # ---- choosing a key ----
 
@@ -165,19 +251,25 @@ class KeyPool:
             self._pending[key.id].add(turn)
             admitted = False
             try:
-                if key.rpm and self._limiter is not None:
+                if key.rpm:
+                    # Estimate from prediction start so delayed delivery cannot
+                    # restart the wait. Admission still uses this request's decision.
+                    started = self._clock()
                     decision = await self._predicted_limit(key)
-                    if decision is not None and not decision.allowed:
-                        waits.append(max(1, decision.retry_after_s))
+                    if not decision.allowed:
+                        wait = max(1, decision.retry_after_s)
+                        self.availability.record_rpm(key.id, turn, started + wait)
+                        waits.append(wait)
                         continue
+                    self.availability.record_rpm(key.id, turn, None)
                     # Observe peer cooldowns through this final PTTL snapshot.
                     # Dispatch is not atomic with Redis: later cooldowns can race it.
                     if self._redis is not None:
                         observed = self._persistent.get(key.id)
                         try:
                             ms = await self._redis.pttl(keycooldown_key(self.provider, key.storage_id))
-                        except (redis_errors.ConnectionError, redis_errors.TimeoutError, ConnectionError, TimeoutError) as exc:
-                            log.warning("provider cooldown recheck unavailable", extra={"error": type(exc).__name__})
+                        except _REDIS_ERRORS as exc:
+                            raise _rpm_failure(exc) from None
                         else:
                             self._remember(key, ms, observed)
                     if key.id in self._persistent:
@@ -207,11 +299,16 @@ class KeyPool:
         return sorted(self.keys, key=priority)
 
     async def _predicted_limit(self, key: ProviderKey):
+        check = getattr(self._limiter, "check_provider", None)
+        if not callable(check):
+            raise RpmUnavailable("Provider RPM limiter is not configured")
         try:
-            return await self._limiter.check_provider(self.provider, key.storage_id, key.rpm)
-        except _REDIS_ERRORS as exc:
-            log.warning("provider key limiter unavailable", extra={"error": type(exc).__name__})
-            return None
+            decision = await check(self.provider, key.storage_id, key.rpm)
+        except _REDIS_ERRORS + (ValueError,) as exc:
+            raise _rpm_failure(exc) from None
+        if type(getattr(decision, "allowed", None)) is not bool:
+            raise RpmUnavailable("Invalid provider RPM decision")
+        return decision
 
     # ---- cooldowns (Redis, shared by every instance; memory as a fallback) ----
 

@@ -218,10 +218,10 @@ async def test_health_tracks_successful_streaming_call(client):
     assert health["window"]["errors"] == 0
 
 
-# 3. Failed provider request records failure
+# 3. Credential rejection records a neutral upstream call
 @pytest.mark.asyncio
 @respx.mock
-async def test_health_tracks_provider_failure(client):
+async def test_health_tracks_credential_rejection_as_neutral(client):
     respx.post(
         f"{GEMINI_PATH}:generateContent"
     ).mock(
@@ -252,9 +252,9 @@ async def test_health_tracks_provider_failure(client):
     assert health is not None
     assert health["total_calls"] == 1
     assert health["window"]["calls"] == 1
-    assert health["window"]["errors"] == 1
-    assert health["consecutive_failures"] == 1
-    assert health["last_error"] is not None
+    assert health["window"]["errors"] == 0
+    assert health["consecutive_failures"] == 0
+    assert health["last_error"] is None
 
 
 # 4. Client-side validation errors must not affect provider health

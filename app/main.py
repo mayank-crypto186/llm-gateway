@@ -20,6 +20,7 @@ from app.logging_setup import setup_logging
 from app.middleware import RequestIDMiddleware
 from app.pricing import calculate_cost, format_usd, load_prices, log_unpriced
 from app.provider_health import HealthTracker
+from app.provider_keys import verify_rpm_redis
 from app.providers.base import ProviderError, make_timeout
 from app.loadtest_safety import require_fake_loadtest, validate_fake_settings
 from app.providers.gemini import GeminiProvider
@@ -74,6 +75,10 @@ async def lifespan(app: FastAPI):
     # Prevent stale runtime references across application lifecycles.
     clear_runtime_state()
     validate_fake_settings(settings)
+    rpm_enabled = settings.groq_key_rpm is not None or settings.gemini_key_rpm is not None
+    if rpm_enabled and not settings.redis_url.strip():
+        raise ValueError("Provider RPM requires a configured REDIS_URL")
+
     if not settings.budget_fail_open and not settings.redis_url.strip():
         raise ValueError("BUDGET_FAIL_OPEN=false requires a configured REDIS_URL")
 
@@ -94,6 +99,9 @@ async def lifespan(app: FastAPI):
             cleanup.push_async_callback(redis.aclose)
             cleanup.callback(clear_runtime_state)
 
+            for name in ("groq", "gemini"):
+                if getattr(settings, f"{name}_key_rpm") is not None:
+                    await verify_rpm_redis(redis, name)
             app.state.redis = redis
             app.state.budget_tracker = FailOpenBudgetTracker(
                 BudgetTracker(redis), fail_open=settings.budget_fail_open
@@ -217,7 +225,9 @@ async def provider_error_handler(request: Request, exc: ProviderError):
 
     headers = {}
 
-    if exc.code in ("provider_circuit_open", "provider_keys_unavailable") and exc.retry_after is not None:
+    if exc.retry_after is not None and exc.code in (
+        "provider_circuit_open", "provider_keys_unavailable", "provider_rpm_unavailable",
+    ):
         headers["Retry-After"] = str(
             max(1, math.ceil(exc.retry_after))
         )

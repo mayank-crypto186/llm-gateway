@@ -1,6 +1,10 @@
 import json
+import re
 import time
 import uuid
+from enum import Enum, auto
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -335,6 +339,40 @@ def usage_from_metadata(meta) -> Usage | None:
     )
 
 
+# Conservative language[-Script][-REGION] subset, without extensions.
+_LOCALE = re.compile(r"[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?", re.I | re.ASCII)
+
+
+def _valid_help_url(value: object) -> bool:
+    """Check syntax only, without resolving or fetching the link."""
+    if not isinstance(value, str) or re.search(r'[\s\x00-\x1f\x7f\\<>"{}|^]|%(?![0-9a-fA-F]{2})', value):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if url.scheme not in ("http", "https") or not host or "@" in url.netloc:
+            return False
+        if url.netloc.endswith(":") or url.port == 0:  # Access also validates the port range.
+            return False
+        if url.netloc.startswith("["):
+            return bool(re.fullmatch(r"\[[^]]+\](?::[0-9]+)?", url.netloc)) and ip_address(host).version == 6
+        name = host.encode("idna").decode("ascii").removesuffix(".")
+        if re.fullmatch(r"[0-9.]+", name):
+            return ip_address(name).version == 4
+        return len(name) <= 253 and all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in name.split(".")
+        )
+    except ValueError:
+        return False
+
+
+class _KeyEvidence(Enum):
+    ABSENT = auto()
+    CONFIRMED_INVALID = auto()
+    AMBIGUOUS_OR_CONTRADICTORY = auto()
+
+
 class GeminiProvider(PooledProvider):
     name = "gemini"
 
@@ -365,7 +403,14 @@ class GeminiProvider(PooledProvider):
 
     @staticmethod
     def _key_error(resp: httpx.Response) -> tuple[bool, bool]:
-        """Return (auth fallback, confirmed invalid credential) for a Gemini 400."""
+        """Return (auth fallback, confirmed invalid credential) for Gemini 400/403.
+
+        Only absent or empty details allow message-only confirmation. Help and
+        LocalizedMessage cannot confirm a key without ErrorInfo. Unrecognized
+        localized text vetoes quarantine rather than guessing its meaning.
+        Help descriptions must be strings when supplied. They describe links,
+        so their wording neither confirms nor contradicts ErrorInfo.
+        """
         try:
             body = resp.json()
         except ValueError:
@@ -373,43 +418,99 @@ class GeminiProvider(PooledProvider):
         error = body.get("error") if isinstance(body, dict) else None
         error = error if isinstance(error, dict) else {}
         message = error.get("message")
-        explicit = isinstance(message, str) and message.strip().casefold() in {
+        invalid_messages = {
             "api key not valid. please pass a valid api key.",
             "api key not valid", "invalid api key", "invalid api key.",
         }
+        explicit = isinstance(message, str) and message.strip().casefold() in invalid_messages
         details = error.get("details")
-        details = details if isinstance(details, list) else []
-        # Untyped or contradictory reasons can guide fallback, never quarantine.
+        evidence = _KeyEvidence.ABSENT
         reported = False
-        consistent = True
-        for item in details:
-            if not isinstance(item, dict):
-                consistent = False
-                continue
-            kind = item.get("@type")
-            invalid = item.get("reason") == "API_KEY_INVALID"
-            reported |= invalid
-            if kind == "type.googleapis.com/google.rpc.ErrorInfo":
-                consistent &= invalid
-            elif "reason" in item or kind not in (
-                "type.googleapis.com/google.rpc.LocalizedMessage",
-                "type.googleapis.com/google.rpc.Help",
-            ):
-                consistent = False
-        confirmed = explicit or (reported and consistent)
+        if "details" in error and not isinstance(details, list):
+            evidence = _KeyEvidence.AMBIGUOUS_OR_CONTRADICTORY
+        elif details:
+            consistent = True
+            for item in details:
+                if not isinstance(item, dict):
+                    consistent = False
+                    continue
+                kind = item.get("@type")
+                invalid = item.get("reason") == "API_KEY_INVALID"
+                reported |= invalid
+                if kind == "type.googleapis.com/google.rpc.ErrorInfo":
+                    metadata = item.get("metadata", {})
+                    consistent &= (
+                        invalid and isinstance(item.get("domain", ""), str)
+                        and isinstance(metadata, dict)
+                        and all(isinstance(k, str) and isinstance(v, str) for k, v in metadata.items())
+                    )
+                elif "reason" in item:
+                    consistent = False
+                elif kind == "type.googleapis.com/google.rpc.LocalizedMessage":
+                    locale, text = item.get("locale"), item.get("message")
+                    consistent &= (
+                        isinstance(locale, str) and _LOCALE.fullmatch(locale) is not None
+                        and isinstance(text, str) and text.strip().casefold() in invalid_messages
+                    )
+                elif kind == "type.googleapis.com/google.rpc.Help":
+                    links = item.get("links")
+                    consistent &= (
+                        isinstance(links, list) and bool(links)
+                        and all(
+                            isinstance(link, dict) and _valid_help_url(link.get("url"))
+                            and isinstance(link.get("description", ""), str)
+                            for link in links
+                        )
+                    )
+                else:
+                    consistent = False
+            if not consistent or not reported:
+                evidence = _KeyEvidence.AMBIGUOUS_OR_CONTRADICTORY
+            elif reported:
+                evidence = _KeyEvidence.CONFIRMED_INVALID
+        confirmed = evidence is _KeyEvidence.CONFIRMED_INVALID or (
+            evidence is _KeyEvidence.ABSENT and explicit
+        )
         return confirmed or reported or "api key" in extract_error_message(resp).lower(), confirmed
 
+    @staticmethod
+    def _resource_denial(resp: httpx.Response) -> bool:
+        try:
+            body = resp.json()
+        except ValueError:
+            return False
+        error = body.get("error") if isinstance(body, dict) else None
+        details = error.get("details") if isinstance(error, dict) else None
+        return isinstance(details, list) and bool(details) and all(
+            isinstance(item, dict)
+            and item.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
+            and item.get("reason") == "IAM_PERMISSION_DENIED"
+            for item in details
+        )
+
     async def _check_response(self, lease, resp: httpx.Response):
-        if resp.status_code != 400:
+        if resp.status_code not in (400, 403):
             return await super()._check_response(lease, resp)
-        await resp.aread()
+        try:
+            await resp.aread()
+        except httpx.RequestError:
+            if resp.status_code != 403:
+                raise
+            # A permission denial is definitive even if its cause is unreadable.
+            err = self._to_error(resp)
+            err.failure_scope = "unconfirmed"
+            raise err from None
         auth_error, invalid = self._key_error(resp)
         if invalid:
             await lease.mark_invalid()
-        if auth_error:
+        if auth_error or resp.status_code == 403:
+            # An access denial is not evidence that other models are down.
+            scope = "credential" if invalid else "provider"
+            if resp.status_code == 403 and not invalid:
+                scope = "resource" if not auth_error and self._resource_denial(resp) else "unconfirmed"
             raise ProviderError(
-                502, "provider_auth_error", "Provider credential rejected",
-                False, self.name, 400,
+                502, "provider_auth_error", "Provider authentication failed",
+                False, self.name, resp.status_code, failure_scope=scope,
             )
         raise self._to_error(resp)
 

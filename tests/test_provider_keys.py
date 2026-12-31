@@ -11,7 +11,7 @@ import fakeredis
 import fakeredis.aioredis
 import pytest
 
-from app.provider_keys import (KeyPool, NoKeyAvailable, ProviderKey, load_provider_keys)
+from app.provider_keys import (KeyPool, NoKeyAvailable, ProviderKey, RpmUnavailable, load_provider_keys)
 from app.ratelimit import TokenBucketLimiter
 from app.resilience import call_with_retries
 from app.config import Settings
@@ -209,9 +209,11 @@ async def test_redis_outage_falls_back_to_local_cooldowns_and_keeps_serving():
     assert bad not in {await use_once(pool) for _ in range(6)}      # still honored, from local memory
 
 
-async def test_limiter_outage_skips_the_prediction_instead_of_blocking():
+async def test_limiter_outage_blocks_configured_rpm():
     pool = KeyPool("groq", keys(2, rpm=1), limiter=BrokenLimiter())
-    assert [await use_once(pool) for _ in range(4)]                 # no error, keys are used
+    with pytest.raises(RpmUnavailable):
+        await use_once(pool)
+    assert all(not row["in_flight"] for row in pool.stats().values())
 
 
 # ---------- secrets and configuration ----------
@@ -337,7 +339,7 @@ async def test_http_failure_and_exhaustion(cls, status, stream, caplog):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         provider = cls(api_key=secret, client=client)
-        for expected in (status, None):
+        for expected in (status, status if status == 403 else None):
             with pytest.raises(ProviderError) as caught:
                 if stream:
                     await anext(provider.stream(request()))
@@ -347,8 +349,11 @@ async def test_http_failure_and_exhaustion(cls, status, stream, caplog):
             assert err.provider == cls.name and err.upstream_status == expected
             assert secret not in str(err) + repr(err.to_dict()) + caplog.text
             assert err.fallback_eligible
-        assert len(calls) == 1 and not err.retryable and not err.counts_against_provider
-        assert err.code == "provider_keys_unavailable" and 0 < err.retry_after <= 3600
+        if status == 403:
+            assert len(calls) == 2 and err.code == "provider_auth_error"
+        else:
+            assert len(calls) == 1 and not err.retryable and not err.counts_against_provider
+            assert err.code == "provider_keys_unavailable" and 0 < err.retry_after <= 3600
         assert provider.key_pool.stats()[cls.name + "-1"]["in_flight"] == 0
 
 
@@ -437,8 +442,9 @@ async def test_cooldown_during_prediction_is_rechecked():
         async def check_provider(self, *args):
             started.set()
             await resume.wait()
+            return Mock(allowed=True)
 
-    pool = KeyPool("groq", keys(1, rpm=5))
+    pool = KeyPool("groq", keys(1, rpm=5), limiter=Mock(check_provider=AsyncMock(return_value=Mock(allowed=True))))
     async with pool.lease() as first:
         pool.bind_redis(None, Paused())
         second = asyncio.create_task(pool.acquire())
@@ -542,6 +548,7 @@ async def test_peer_cooldown_during_prediction(server, invalid, count):
     async def predict(*args):
         entered.set()
         await resume.wait()
+        return Mock(allowed=True)
 
     async with new_client(server) as a, new_client(server) as b:
         pool = KeyPool("groq", keys(count, rpm=5), redis=a, limiter=Mock(check_provider=predict))
@@ -568,12 +575,13 @@ async def test_peer_cooldown_during_prediction(server, invalid, count):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_recheck_outage_uses_local_state(server, monkeypatch, caplog):
+async def test_recheck_outage_fails_closed(server, monkeypatch, caplog):
     async with new_client(server) as redis:
         check = AsyncMock(side_effect=ConnectionError("synthetic-private"))
         monkeypatch.setattr(redis, "pttl", check)
-        pool = KeyPool("groq", keys(1, rpm=5), redis=redis, limiter=AsyncMock())
-        assert await use_once(pool) == "groq-1"
+        pool = KeyPool("groq", keys(1, rpm=5), redis=redis, limiter=Mock(check_provider=AsyncMock(return_value=Mock(allowed=True))))
+        with pytest.raises(RpmUnavailable):
+            await use_once(pool)
         check.assert_awaited_once()
         assert "synthetic-private" not in caplog.text
 
@@ -616,6 +624,7 @@ async def test_overlapping_predictions_and_cancellation(strategy):
         if len(seen) == 6:
             barrier.set()
         await barrier.wait()
+        return Mock(allowed=True)
 
     creds = keys(3, rpm=5)
     pool = KeyPool("groq", creds, strategy, limiter=Mock(check_provider=predict))
@@ -663,12 +672,12 @@ async def test_status_before_failed_body(cls, health, status, failure):
                         429: "provider_rate_limited",
                         200: "provider_timeout" if failure is httpx.ReadTimeout else "provider_unreachable"}
             assert error.value.code == expected[status]
-        assert body.closed and body.read == (status == 200)
+        assert body.closed and body.read == (status == 200 or (cls is GeminiProvider and status == 403))
         stats = provider.key_pool.stats()[cls.name + "-1"]
         assert stats["in_flight"] == 0
-        assert stats["invalid"] == int(status in (401, 403))
+        assert stats["invalid"] == int(status == 401)
         assert stats["rate_limited"] == int(status == 429)
-        if status != 200:
+        if status in (401, 429):
             with pytest.raises(NoKeyAvailable):
                 await provider.key_pool.acquire()
 
@@ -770,11 +779,15 @@ async def test_persistent_cooldown_during_prediction(server):
     async with new_client(server) as redis:
         async def predict(provider, fingerprint, rpm):
             await redis.set(keycooldown_key(provider, fingerprint), "1")
+            return Mock(allowed=True)
 
-        pool = KeyPool("groq", keys(1, rpm=5), redis=redis, limiter=Mock(check_provider=predict))
+        check = AsyncMock(side_effect=predict)
+        pool = KeyPool("groq", keys(1, rpm=5), redis=redis, limiter=Mock(check_provider=check))
         for _ in range(2):
             with pytest.raises(NoKeyAvailable):
                 await pool.acquire()
+        check.assert_awaited_once_with("groq", pool.keys[0].storage_id, 5)
+        assert not any(pool._pending.values())
         assert pool.stats()["groq-1"]["in_flight"] == 0
 
 
@@ -813,6 +826,7 @@ async def test_repeated_overlapping_admissions(strategy, order):
         gate = asyncio.Event()
         arrivals.put_nowait((ids[fingerprint], gate, asyncio.current_task()))
         await gate.wait()
+        return Mock(allowed=True)
 
     pool = KeyPool("groq", creds, strategy, limiter=Mock(check_provider=predict))
     for _ in range(12):
@@ -845,6 +859,7 @@ async def test_failed_older_reservation_restores_turn(strategy, outcome):
             entered.set()
             await resume.wait()
             return Mock(allowed=False, retry_after_s=1)
+        return Mock(allowed=True)
 
     pool = KeyPool("groq", keys(3, rpm=5), strategy, limiter=Mock(check_provider=predict))
     first = asyncio.create_task(use_once(pool))
@@ -902,11 +917,12 @@ async def test_persistent_peer_outage_and_recovery(server, strategy, replacement
 @pytest.mark.parametrize("strategy", ["round_robin", "least_loaded"])
 async def test_persistent_recheck_survives_outage_with_healthy_peer(server, strategy):
     async with new_client(server) as redis, new_client(server) as peer:
-        creds = keys(2, rpm=5)
+        creds = [keys(1, rpm=5)[0], keys(2)[1]]
 
         async def predict(provider, fingerprint, rpm):
             if fingerprint == creds[0].storage_id:
                 await peer.set(keycooldown_key(provider, fingerprint), "peer")
+            return Mock(allowed=True)
 
         pool = KeyPool("groq", creds, strategy, redis=redis, limiter=Mock(check_provider=predict))
         assert await use_once(pool) == "groq-2"
@@ -922,7 +938,7 @@ async def test_persistent_quarantine_wins_over_overlapping_reads(server, monkeyp
     entered, resume = asyncio.Event(), asyncio.Event()
     async with new_client(server) as redis, new_client(server) as peer:
         pool = KeyPool("groq", keys(1, rpm=5), redis=redis,
-                       limiter=Mock(check_provider=AsyncMock(return_value=None)))
+                       limiter=Mock(check_provider=AsyncMock(return_value=Mock(allowed=True))))
         name = keycooldown_key("groq", pool.keys[0].storage_id)
         if path == "pipeline":
             # A previously observed quarantine must not be cleared by a stale
@@ -960,7 +976,8 @@ async def test_persistent_quarantine_wins_over_overlapping_reads(server, monkeyp
                 if outcome == "cancel":
                     task.cancel()
                 resume.set()
-                with pytest.raises(asyncio.CancelledError if outcome == "cancel" else NoKeyAvailable):
+                expected = RpmUnavailable if path == "recheck" and outcome == "failure" else NoKeyAvailable
+                with pytest.raises(asyncio.CancelledError if outcome == "cancel" else expected):
                     await asyncio.wait_for(task, 2)
             finally:
                 task.cancel()
@@ -972,5 +989,5 @@ async def test_persistent_quarantine_wins_over_overlapping_reads(server, monkeyp
         assert pool.stats()["groq-1"]["requests"] == 0
         assert not any(pool._pending.values())
         await peer.delete(name)
-        pool.bind_redis(redis, None)
+        pool.bind_redis(redis, TokenBucketLimiter(redis))
         assert await use_once(pool) == "groq-1"

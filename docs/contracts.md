@@ -426,7 +426,11 @@ A dependency failure should make the instance unready; it should not be treated 
 - Allows one half-open probe after cooldown. Success closes the circuit; failure reopens it.
 - Expired probes can be replaced after `BREAKER_PROBE_LEASE_SECONDS` (default: 90 seconds).
 - Unique probe IDs prevent stale operations from modifying the active probe.
-- Counts retryable provider errors, provider authentication failures, truncated streams, empty responses and invalid stream data.
+- `ProviderError.counts_against_provider` counts provider-wide retryable errors,
+  provider-wide authentication failures, truncated streams, empty responses and
+  invalid stream data. Credential-local authentication failures, resource-specific
+  permission denials and unconfirmed 429s are neutral. See
+  [Provider credential admission and failures](#provider-credential-admission-and-failures).
 - Excludes client errors, upstream 404 errors, missing API keys, cancellations and circuit-open rejections.
 - Open circuits return HTTP 503 with `provider_circuit_open` and a `Retry-After` header when the error reaches the client.
 - Circuit-open errors are non-retryable but fallback-eligible.
@@ -574,6 +578,46 @@ Tokenizer: `cl100k_base`
 - Successful responses identify the serving provider and model through
   `X-Gateway-Provider`, `X-Gateway-Model` and `X-Gateway-Fallbacks`.
 - Retry/fallback logs include `provider_fallback` and `fallback_exhausted`.
+
+### Provider credential admission and failures
+
+For Gemini, a confirmed invalid credential (including HTTP 401) is quarantined
+for one hour. A 403 with structured IAM permission denial is resource-scoped.
+Other inconclusive or unreadable 403s are unconfirmed. Neither denial quarantines
+a key or increments the provider breaker. All three return sanitized
+`provider_auth_error` and allow the next eligible target without retrying the
+same target. Genuine 503s and provider timeouts still count against the breaker.
+
+| Throttle evidence | Cooldown and retry on this target | Breaker and health |
+|---|---|---|
+| Confirmed credential limit | Cool that key. An existing retry may use another eligible key. | Neutral |
+| Confirmed provider/project limit | No individual penalty. Respect Retry-After within the existing retry budget, without a special key rotation attempt. | Provider failure |
+| Unconfirmed 429 | Rest the responding key as a precaution. An existing retry may try another eligible key. | Neutral, scope unknown |
+| Pool exhausted by cooldowns or predictive quota | No upstream request or same-target retry. Return the earliest known retry guidance. | Neutral, temporarily degraded |
+
+Neither Groq nor Gemini currently has a verified scope signal here. Both ignore
+`X-RateLimit-Scope` and treat 429s as unconfirmed, even with a single key.
+Confirmed scopes are adapter extension points only. Exhaustion cannot prove
+shared quota. After observing throttling or pool exhaustion, health reads
+the pool's current monotonic deadlines. A credential must clear both its
+cooldown and any observed predictive RPM denial. The earliest eligible key
+ends pool degradation. Persistent quarantine has no known expiry, and its
+retry hint is only a recheck interval. A fresh positive RPM decision can
+clear the estimate early. HTTP cleanup and late successes never reset timers.
+This local estimate neither authorizes dispatch nor shortens upstream backoff.
+Per-key throttle counts track cooldowns.
+Upstream throttles use `provider_rate_limited`, exhausted admissions use
+`provider_keys_unavailable`. Both allow fallback before streaming begins.
+No retry or fallback occurs after output starts.
+
+Configured provider RPM requires Redis. Startup runs a Lua probe under each
+configured provider's `gw:provider_rl:<provider>:probe:<uuid>` namespace.
+It checks absence, TIME, HMGET, HSET, EXPIRE and PTTL, requires DEL for atomic
+cleanup and sets a ten-second backup expiry. It checks direct PTTL on a fresh
+`gw:keycool:<provider>:probe:<uuid>` name. Probe access cannot guarantee
+per-fingerprint ACLs or future availability. Runtime admission still fails
+closed with sanitized 503 `provider_rpm_unavailable` if enforcement fails.
+It neither dispatches upstream nor counts a provider failure.
 
 ### Active models and migration (Week 3 Day 2)
 

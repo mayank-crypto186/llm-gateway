@@ -5,7 +5,9 @@ import math
 import httpx
 
 from app.config import settings
-from app.provider_keys import KeyLease, KeyPool, NoKeyAvailable, ProviderKey, load_provider_keys
+from app.provider_keys import (
+    KeyLease, KeyPool, NoKeyAvailable, ProviderKey, RpmUnavailable, load_provider_keys,
+)
 from app.providers.base import Provider, ProviderError, error_from_status, parse_retry_after
 from app.ratelimit import TokenBucketLimiter
 
@@ -38,6 +40,8 @@ class PooledProvider(Provider):
             limiter = None
             if redis is not None and any(key.rpm for key in self.key_pool.keys):
                 limiter = TokenBucketLimiter(redis)
+                if not callable(limiter.check_provider) or not callable(limiter._script):
+                    raise RpmUnavailable("Provider RPM requires a usable Redis script")
             self.key_pool.bind_redis(redis, limiter)
 
     @asynccontextmanager
@@ -46,14 +50,23 @@ class PooledProvider(Provider):
             raise ProviderError(500, "missing_api_key", "Provider API key is not set", provider=self.name)
         try:
             lease = await self.key_pool.acquire()
+        except RpmUnavailable:
+            raise ProviderError(503, "provider_rpm_unavailable", "Provider quota check unavailable",
+                                provider=self.name, retry_after=5) from None
         except NoKeyAvailable as exc:
             raise ProviderError(503, "provider_keys_unavailable", "No provider key available",
-                                provider=self.name, retry_after=exc.retry_after_s) from None
+                                provider=self.name, retry_after=exc.retry_after_s, failure_scope="pool",
+                                pool_wait=self.key_pool.availability.wait_s) from None
         async with lease:
             yield lease
 
     def _to_error(self, resp: httpx.Response) -> ProviderError:
         return error_from_status(self.name, resp.status_code, "Provider request failed", parse_retry_after(resp))
+
+    def _throttle_scope(self, resp: httpx.Response) -> str:
+        # Override only for a documented provider signal. Neither adapter
+        # currently trusts X-RateLimit-Scope or infers scope from pool size.
+        return "unconfirmed"
 
     async def _check_response(self, lease: KeyLease, resp: httpx.Response):
         if resp.status_code == 200:
@@ -63,14 +76,20 @@ class PooledProvider(Provider):
             if seconds is None or not math.isfinite(seconds):
                 # Let the existing retry loop wait out a headerless single-key 429.
                 seconds = 0.25 if len(self.key_pool.keys) == 1 else None
+            scope = self._throttle_scope(resp)
+            if scope == "provider":
+                raise error_from_status(self.name, 429, "Provider rate limit exceeded", seconds)
             cooldown = await lease.mark_rate_limited(seconds)
             err = error_from_status(self.name, 429, "Provider rate limit exceeded")
-            if len(self.key_pool.keys) == 1:
+            err.failure_scope = "credential" if scope == "credential" else "unconfirmed"
+            err.pool_wait = self.key_pool.availability.wait_s
+            if self.key_pool.cooldown_wait_s() > 0:
                 err.retry_after = cooldown
             raise err
-        if resp.status_code in (401, 403):
+        if resp.status_code == 401:
             await lease.mark_invalid()
-            raise error_from_status(self.name, resp.status_code, "Provider credential rejected")
+            raise ProviderError(502, "provider_auth_error", "Provider credential rejected",
+                                False, self.name, 401, failure_scope="credential")
         raise self._to_error(resp)
 
     async def _post(self, url, payload):

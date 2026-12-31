@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import AsyncIterator
+from typing import AsyncIterator, Callable, Literal
 
 import httpx
 from httpx._decoders import LineDecoder, TextDecoder
@@ -72,6 +72,9 @@ class ProviderError(Exception):
         provider: str | None = None,
         upstream_status: int | None = None,
         retry_after: float | None = None,
+        *,
+        failure_scope: Literal["provider", "credential", "resource", "unconfirmed", "pool"] = "provider",
+        pool_wait: Callable[[], float] | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
@@ -81,6 +84,8 @@ class ProviderError(Exception):
         self.provider = provider
         self.upstream_status = upstream_status
         self.retry_after = retry_after
+        self.failure_scope = failure_scope
+        self.pool_wait = pool_wait  # Live local observation, never retry guidance.
         self.attempts = 1
         self.retry_delay = 0.0
 
@@ -114,7 +119,7 @@ class ProviderError(Exception):
         failures count. Client errors, upstream 404s, missing keys, and
         circuit-open rejections do not.
         """
-        if self.upstream_status == 404:
+        if self.failure_scope != "provider" or self.upstream_status == 404:
             return False
         return self.retryable or self.code in PROVIDER_FAILURE_CODES
 
