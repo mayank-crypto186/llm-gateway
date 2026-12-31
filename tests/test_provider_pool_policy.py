@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
 import fakeredis.aioredis
+import httpcore
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -415,6 +416,330 @@ def threshold_one(monkeypatch):
     monkeypatch.setattr(settings, "breaker_failure_threshold", 1)
     monkeypatch.setattr(settings, "retry_max_retries", 1)
     monkeypatch.setattr(settings, "retry_base_delay", 0)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("level", ["org", "project", None])
+async def test_groq_permission_fallback(threshold_one, stream, level):
+    pool = KeyPool("groq", load_provider_keys("groq", "fake-a", None))
+    health, store = HealthTracker(), InMemoryBreakerStore()
+    calls = []
+    error = {"message": "private-sentinel"}
+    if level:
+        error.update(type="permissions_error", code=f"model_permission_blocked_{level}")
+
+    def handle(req):
+        model = json.loads(req.content)["model"]
+        calls.append(model)
+        if model == "restricted":
+            return httpx.Response(403, json={"error": error})
+        if model == "available":
+            return success(stream)
+        return httpx.Response(401 if level else 503)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        providers = {"groq": GroqProvider(client=client, key_pool=pool)}
+        restricted = Target("groq", "restricted")
+        breaker = CircuitBreakers(store)
+        with pytest.raises(ProviderError) as denied:
+            await run_targets(providers, [restricted], health, store, stream)
+        err = denied.value
+        assert await breaker.state_name("groq") == "closed"
+        assert err.failure_scope == ("resource" if level else "unconfirmed")
+        assert err.upstream_status == 403 and err.code == "provider_auth_error"
+        assert err.fallback_eligible and not err.retryable and not err.counts_against_provider
+        assert "private-sentinel" not in str(err.to_dict())
+        targets = [restricted, Target("groq", "available")]
+        assert await run_targets(providers, targets, health, store, stream) == 1
+        assert calls == ["restricted", "restricted", "available"]
+        assert health.provider_status("groq")["window"]["errors"] == 0
+        assert pool.stats()["groq-1"]["invalid"] == 0
+        assert_idle(pool)
+
+        # A subsequent genuine credential rejection or outage must retain its scope.
+        with pytest.raises(ProviderError) as failure:
+            await run_targets(providers, [Target("groq", "failure")], health, store, stream)
+        assert calls[3:] == ["failure"]
+        assert failure.value.code == ("provider_auth_error" if level else "provider_circuit_open")
+        assert await breaker.state_name("groq") == ("closed" if level else "open")
+        assert health.provider_status("groq")["window"]["errors"] == int(not level)
+        assert pool.stats()["groq-1"]["invalid"] == int(bool(level))
+        assert_idle(pool)
+
+
+class GroqDeniedBody(httpx.AsyncByteStream):
+    def __init__(self, mode):
+        self.mode = mode
+        self.reading = asyncio.Event()
+        self.closes = 0
+
+    async def __aiter__(self):
+        self.reading.set()
+        if self.mode == "nested":
+            yield b"[" * 10000 + b"]" * 10000
+            return
+        if self.mode == "cancel":
+            await asyncio.Event().wait()
+        raise httpx.ReadError("private-read")
+
+    async def aclose(self):
+        self.closes += 1
+        if self.mode != "nested":
+            raise httpx.CloseError("private-close")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("mode", ["read-close", "nested", "cancel"])
+async def test_groq_denied_body(threshold_one, stream, mode):
+    pool = KeyPool("groq", load_provider_keys("groq", "fake-a", None))
+    health, store = HealthTracker(), InMemoryBreakerStore()
+    first = GroqDeniedBody(mode)
+    bodies, calls = [], []
+
+    def handle(req):
+        calls.append(json.loads(req.content)["model"])
+        if calls[-1] == "available":
+            return success(stream)
+        bodies.append(GroqDeniedBody(mode) if bodies else first)
+        return httpx.Response(403, headers={"Content-Type": "application/json"}, stream=bodies[-1])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        providers = {"groq": GroqProvider(client=client, key_pool=pool)}
+        targets = [Target("groq", "restricted"), Target("groq", "available")]
+        if mode == "cancel":
+            task = asyncio.create_task(run_targets(providers, targets, health, store, stream))
+            try:
+                await asyncio.wait_for(first.reading.wait(), 2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+                assert calls == ["restricted"]
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        else:
+            assert await run_targets(providers, targets, health, store, stream) == 1
+            assert calls == ["restricted", "available"]
+            with pytest.raises(ProviderError) as caught:
+                await run_targets(providers, targets[:1], health, store, stream)
+            err = caught.value
+            assert err.upstream_status == 403 and err.failure_scope == "unconfirmed"
+            assert err.fallback_eligible and not err.retryable and not err.counts_against_provider
+            assert "private-" not in str(err.to_dict())
+            assert calls == ["restricted", "available", "restricted"]
+        assert bodies and all(b.reading.is_set() and b.closes == 1 for b in bodies)
+        assert await CircuitBreakers(store).state_name("groq") == "closed"
+        assert health.provider_status("groq")["window"]["errors"] == 0
+        assert pool.stats()["groq-1"]["invalid"] == 0
+        assert pool.cooldown_wait_s() == 0
+        assert_idle(pool)
+
+
+class ResetWire(httpcore.AsyncNetworkStream):
+    """Feed the installed HTTP/1.1 stack without opening a socket."""
+
+    def __init__(self, mode, reading):
+        self.mode = mode
+        self.reading = reading
+        self.reads = self.closes = 0
+
+    async def write(self, buffer, timeout=None):
+        pass
+
+    async def read(self, max_bytes, timeout=None):
+        self.reads += 1
+        if self.mode == "before":
+            raise ConnectionResetError("private-reset")
+        if self.reads == 1:
+            return b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n{"
+        self.reading.set()
+        if self.mode == "cancel":
+            await asyncio.Event().wait()
+        raise httpcore.ReadError("private-read")
+
+    async def aclose(self):
+        self.closes += 1
+        if self.mode != "before":
+            raise ConnectionResetError("private-close")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("mode", ["read-reset", "cancel", "before"])
+async def test_groq_transport_reset(threshold_one, stream, mode, caplog):
+    pool = KeyPool("groq", load_provider_keys("groq", "fake-a", None))
+    health, store = HealthTracker(), InMemoryBreakerStore()
+    wires, calls = [], []
+    reading = asyncio.Event()
+    transport = httpx.AsyncHTTPTransport()
+
+    async def connect(**kwargs):
+        wire = ResetWire(mode, reading)
+        wires.append(wire)
+        return wire
+
+    transport._pool._network_backend = Mock(connect_tcp=connect)
+
+    async def dispatch(req):
+        calls.append(json.loads(req.content)["model"])
+        if calls[-1] == "available":
+            return success(stream)
+        return await transport.handle_async_request(req)
+
+    async with transport, httpx.AsyncClient(transport=httpx.MockTransport(dispatch)) as client:
+        provider = GroqProvider(client=client, key_pool=pool, base_url="http://offline.invalid")
+        targets = [Target("groq", model) for model in ("restricted", "available")]
+
+        async def run(chain):
+            return await run_targets({"groq": provider}, chain, health, store, stream)
+
+        if mode == "cancel":
+            task = asyncio.create_task(run(targets))
+            try:
+                await asyncio.wait_for(reading.wait(), 2)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        elif mode == "before":
+            with pytest.raises(ProviderError) as caught:
+                await run(targets[:1])
+            assert caught.value.code == "provider_circuit_open"
+        else:
+            assert await run(targets) == 1
+            with pytest.raises(ProviderError) as caught:
+                await run(targets[:1])
+            err = caught.value
+            assert err.upstream_status == 403 and err.failure_scope == "unconfirmed"
+            assert not err.counts_against_provider and err.fallback_eligible and not err.retryable
+            assert "private-" not in str(err.to_dict())
+        outage = mode == "before"
+        assert calls == (["restricted"] if mode in ("before", "cancel")
+                         else ["restricted", "available", "restricted"])
+        assert await CircuitBreakers(store).state_name("groq") == ("open" if outage else "closed")
+        assert health.provider_status("groq")["window"]["errors"] == int(outage)
+        assert pool.stats()["groq-1"]["invalid"] == 0 and pool.cooldown_wait_s() == 0
+        assert_idle(pool)
+    assert len(wires) == calls.count("restricted")
+    assert all(w.closes == 1 and w.reads == (1 if outage else 2) for w in wires)
+    assert "private-" not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_groq_explicit_close_reset(threshold_one, stream, caplog):
+    # Isolate HTTPX response cleanup from HTTP Core's separate pool shutdown.
+    body = GroqDeniedBody("read-close")
+    body.aclose = AsyncMock(side_effect=ConnectionResetError("private-close"))
+    denied = httpx.Response(403, stream=body)
+    handle = Mock(side_effect=[denied, success(stream)])
+    pool = KeyPool("groq", load_provider_keys("groq", "fake-a", None))
+    health, store = HealthTracker(), InMemoryBreakerStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = GroqProvider(client=client, key_pool=pool)
+        targets = [Target("groq", model) for model in ("restricted", "available")]
+        assert await run_targets({"groq": provider}, targets, health, store, stream) == 1
+    body.aclose.assert_awaited_once()
+    assert not body.reading.is_set() and denied.is_closed and handle.call_count == 2
+    assert await CircuitBreakers(store).state_name("groq") == "closed"
+    assert health.provider_status("groq")["window"]["errors"] == 0
+    assert pool.cooldown_wait_s() == 0 and "private-close" not in caplog.text
+    assert_idle(pool)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("failure", [ConnectionResetError, httpx.CloseError])
+async def test_groq_cancel_during_close(threshold_one, stream, failure):
+    closing = asyncio.Event()
+
+    async def close():
+        closing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            raise failure("private-close")
+
+    body = GroqDeniedBody("read-close")
+    body.aclose = AsyncMock(side_effect=close)
+    denied = httpx.Response(403, headers={"Content-Type": "application/json"}, stream=body)
+    handle = Mock(side_effect=[denied, success(stream)])
+    pool = pool_for(GroqProvider)
+    health, store = HealthTracker(), InMemoryBreakerStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = GroqProvider(client=client, key_pool=pool)
+        targets = [Target("groq", model) for model in ("restricted", "available")]
+        task = asyncio.create_task(run_targets({"groq": provider}, targets, health, store, stream))
+        try:
+            await asyncio.wait_for(closing.wait(), 2)
+            assert body.reading.is_set() and task.cancelling() == 0
+            assert task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 2)
+            assert task.cancelled() and task.cancelling() == 1
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    handle.assert_called_once()
+    body.aclose.assert_awaited_once()
+    assert await CircuitBreakers(store).state_name("groq") == "closed"
+    assert health.provider_status("groq")["window"]["errors"] == 0
+    assert pool.cooldown_wait_s() == 0
+    assert_idle(pool)
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["chat", "stream"])
+@pytest.mark.parametrize("mode", ["child", "prior-cancel", "before"])
+async def test_groq_child_cancel_reset(threshold_one, stream, mode):
+    child = asyncio.get_running_loop().create_future()
+    child.cancel()
+
+    class ChildReset(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            try:
+                yield await child
+            except asyncio.CancelledError:
+                raise ConnectionResetError("private-reset")
+
+    calls = []
+
+    async def handle(req):
+        calls.append(json.loads(req.content)["model"])
+        if mode == "before":
+            await anext(ChildReset().__aiter__())
+        if calls[-1] == "available":
+            return success(stream)
+        return httpx.Response(403, headers={"Content-Type": "application/json"}, stream=ChildReset())
+
+    pool = KeyPool("groq", load_provider_keys("groq", "fake-a", None))
+    health, store = HealthTracker(), InMemoryBreakerStore()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = GroqProvider(client=client, key_pool=pool)
+        targets = [Target("groq", model) for model in ("restricted", "available")]
+
+        async def run():
+            if mode == "prior-cancel":
+                # An already handled request can leave a nonzero cancellation count.
+                asyncio.current_task().cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+            return await run_targets({"groq": provider}, targets, health, store, stream)
+
+        task = asyncio.create_task(run())
+        if mode == "before":
+            with pytest.raises(ProviderError) as caught:
+                await task
+            assert caught.value.code == "provider_circuit_open"
+            assert calls == ["restricted"]
+        else:
+            assert await task == 1
+            assert calls == ["restricted", "available"]
+        assert child.cancelled() and not task.cancelled()
+        assert task.cancelling() == int(mode == "prior-cancel")
+        assert await CircuitBreakers(store).state_name("groq") == ("open" if mode == "before" else "closed")
+        assert health.provider_status("groq")["window"]["errors"] == int(mode == "before")
+        assert pool.cooldown_wait_s() == 0
+        assert_idle(pool)
 
 
 @pytest.mark.parametrize("stream", [False, True])

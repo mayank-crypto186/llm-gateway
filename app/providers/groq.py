@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 
@@ -5,7 +6,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.config import settings
-from app.provider_keys import KeyPool
+from app.provider_keys import KeyLease, KeyPool
 from app.providers.pooled import PooledProvider
 from app.providers.base import (
     ProviderError,
@@ -20,6 +21,18 @@ from app.schemas import (
     Usage,
 )
 from app.tokens import provider_usage_reported
+
+
+def _cancellation_count() -> int:
+    task = asyncio.current_task()
+    return task.cancelling() if task is not None else 0
+
+
+def _restore_cancellation(before: int) -> None:
+    # Transport cleanup can replace CancelledError. Only a new request on
+    # this task counts, not a cancelled child or an earlier handled cancel.
+    if _cancellation_count() > before:
+        raise asyncio.CancelledError from None
 
 
 def _stream_chunk(data: str) -> ChatCompletionChunk:
@@ -72,6 +85,42 @@ class GroqProvider(PooledProvider):
             "Content-Type": "application/json",
         }
 
+    async def _check_response(self, lease: KeyLease, resp: httpx.Response) -> None:
+        if resp.status_code != 403:
+            return await super()._check_response(lease, resp)
+
+        # Groq documents model blocks at /docs/model-permissions. A 403
+        # alone establishes neither invalid credentials nor a provider outage.
+        err = self._to_error(resp)
+        err.failure_scope = "unconfirmed"
+        before = _cancellation_count()
+        try:
+            if resp.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                raise err
+            await resp.aread()
+        except (ConnectionResetError, httpx.RequestError):
+            _restore_cancellation(before)
+            raise err from None
+        finally:
+            # HTTPX marks the response closed before awaiting transport cleanup.
+            # Close here so context exit cannot replace a known 403 or cancellation.
+            try:
+                closing = _cancellation_count()
+                await resp.aclose()
+            except (httpx.HTTPError, ConnectionResetError):
+                _restore_cancellation(closing)
+                logging.getLogger(__name__).warning("Groq 403 response cleanup failed")
+
+        try:
+            body = resp.json()
+        except (ValueError, RecursionError):
+            raise err from None
+        detail = body.get("error") if isinstance(body, dict) else None
+        if (isinstance(detail, dict) and detail.get("type") == "permissions_error"
+                and detail.get("code") in ("model_permission_blocked_org", "model_permission_blocked_project")):
+            err.failure_scope = "resource"
+        raise err
+
     async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
         if self.key_pool is None:
             raise ProviderError(
@@ -81,9 +130,14 @@ class GroqProvider(PooledProvider):
         payload = req.model_dump(exclude_none=True)
         payload["stream"] = False
 
+        before = _cancellation_count()
         try:
             resp = await self._post(f"{self.base_url}/chat/completions", payload)
+        except ConnectionResetError:
+            _restore_cancellation(before)
+            raise error_from_httpx(self.name, httpx.ReadError("Connection reset")) from None
         except httpx.RequestError as e:
+            _restore_cancellation(before)
             raise error_from_httpx(self.name, e) from None
 
         try:
@@ -107,6 +161,7 @@ class GroqProvider(PooledProvider):
         payload = req.model_dump(exclude_none=True)
         payload["stream"] = True
 
+        before = _cancellation_count()
         try:
             # `async with` guarantees the upstream connection is closed when
             # this generator finishes, fails, or is closed by a disconnect.
@@ -131,6 +186,8 @@ class GroqProvider(PooledProvider):
                             done = True
                             break
                         yield _stream_chunk(data)
+                        # The consumer after prefetch may run in a different task.
+                        before = _cancellation_count()
                 finally:
                     await lines.aclose()
 
@@ -142,7 +199,11 @@ class GroqProvider(PooledProvider):
                         False,
                         self.name,
                     )
+        except ConnectionResetError:
+            _restore_cancellation(before)
+            raise error_from_httpx(self.name, httpx.ReadError("Connection reset")) from None
         except httpx.RequestError as e:
+            _restore_cancellation(before)
             raise error_from_httpx(self.name, e) from None
         except ValueError:
             raise ProviderError(
