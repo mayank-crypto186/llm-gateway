@@ -48,3 +48,11 @@ def _key_uuid(api_key_id: str | UUID) -> UUID:
     if str(identifier) != api_key_id.lower():
         raise ValueError("Expected an API key UUID")
     return identifier
+
+
+def keycooldown_key(provider: str, key_id: str) -> str:
+    return f"gw:keycool:{provider}:{key_id}"
+
+
+def provider_ratelimit_key(provider: str, key_id: str) -> str:
+    return f"gw:provider_rl:{provider}:{key_id}"

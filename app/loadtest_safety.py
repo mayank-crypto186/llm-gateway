@@ -23,6 +23,8 @@ def fake_provider_origin(name, base_url, api_key):
 def validate_fake_settings(settings):
     if settings.loadtest_fake_only:
         for name in _PROVIDER_CONFIG:
+            if getattr(settings, f"{name}_api_keys", None) is not None:
+                raise ValueError("LOADTEST_FAKE_ONLY does not accept plural provider credentials")
             if not fake_provider_origin(
                 name, getattr(settings, f"{name}_base_url"), getattr(settings, f"{name}_api_key")
             ):

@@ -1,19 +1,22 @@
 import json
+import re
 import time
 import uuid
+from enum import Enum, auto
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 import httpx
 
 from app.config import settings
+from app.provider_keys import KeyPool
+from app.providers.pooled import PooledProvider
 from app.providers.base import (
-    Provider,
     ProviderError,
     error_from_httpx,
-    error_from_status,
     extract_error_message,
     iter_response_lines,
     make_timeout,
-    parse_retry_after,
 )
 from app.schemas import (
     ChatCompletionChunk,
@@ -197,7 +200,7 @@ def parse_response(
             raise ProviderError(
                 400,
                 "content_blocked",
-                f"Prompt blocked by provider: {block}",
+                "Prompt blocked by provider",
                 False,
                 provider="gemini",
             )
@@ -336,7 +339,41 @@ def usage_from_metadata(meta) -> Usage | None:
     )
 
 
-class GeminiProvider(Provider):
+# Conservative language[-Script][-REGION] subset, without extensions.
+_LOCALE = re.compile(r"[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?", re.I | re.ASCII)
+
+
+def _valid_help_url(value: object) -> bool:
+    """Check syntax only, without resolving or fetching the link."""
+    if not isinstance(value, str) or re.search(r'[\s\x00-\x1f\x7f\\<>"{}|^]|%(?![0-9a-fA-F]{2})', value):
+        return False
+    try:
+        url = urlsplit(value)
+        host = url.hostname
+        if url.scheme not in ("http", "https") or not host or "@" in url.netloc:
+            return False
+        if url.netloc.endswith(":") or url.port == 0:  # Access also validates the port range.
+            return False
+        if url.netloc.startswith("["):
+            return bool(re.fullmatch(r"\[[^]]+\](?::[0-9]+)?", url.netloc)) and ip_address(host).version == 6
+        name = host.encode("idna").decode("ascii").removesuffix(".")
+        if re.fullmatch(r"[0-9.]+", name):
+            return ip_address(name).version == 4
+        return len(name) <= 253 and all(
+            re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in name.split(".")
+        )
+    except ValueError:
+        return False
+
+
+class _KeyEvidence(Enum):
+    ABSENT = auto()
+    CONFIRMED_INVALID = auto()
+    AMBIGUOUS_OR_CONTRADICTORY = auto()
+
+
+class GeminiProvider(PooledProvider):
     name = "gemini"
 
     def __init__(
@@ -344,11 +381,9 @@ class GeminiProvider(Provider):
         api_key: str | None = None,
         base_url: str | None = None,
         client: httpx.AsyncClient | None = None,
+        *, key_pool: KeyPool | None = None,
     ):
-        self.api_key = (
-            api_key or settings.gemini_api_key
-        )
-
+        super().__init__(api_key, key_pool)
         self.base_url = (
             base_url or settings.gemini_base_url
         ).rstrip("/")
@@ -360,46 +395,131 @@ class GeminiProvider(Provider):
             )
         )
 
-    def _headers(self) -> dict:
+    def _headers(self, secret: str) -> dict:
         return {
-            "x-goog-api-key": self.api_key,
+            "x-goog-api-key": secret,
             "Content-Type": "application/json",
         }
 
-    def _to_error(
-        self,
-        resp: httpx.Response,
-    ) -> ProviderError:
+    @staticmethod
+    def _key_error(resp: httpx.Response) -> tuple[bool, bool]:
+        """Return (auth fallback, confirmed invalid credential) for Gemini 400/403.
 
-        message = extract_error_message(resp)
-
-        # Gemini reports a bad key as a 400 rather than a 401.
-        if (
-            resp.status_code == 400
-            and "api key" in message.lower()
-        ):
-            return ProviderError(
-                502,
-                "provider_auth_error",
-                message,
-                False,
-                self.name,
-                400,
-            )
-
-        return error_from_status(
-            self.name,
-            resp.status_code,
-            message,
-            parse_retry_after(resp),
+        Only absent or empty details allow message-only confirmation. Help and
+        LocalizedMessage cannot confirm a key without ErrorInfo. Unrecognized
+        localized text vetoes quarantine rather than guessing its meaning.
+        Help descriptions must be strings when supplied. They describe links,
+        so their wording neither confirms nor contradicts ErrorInfo.
+        """
+        try:
+            body = resp.json()
+        except ValueError:
+            body = None
+        error = body.get("error") if isinstance(body, dict) else None
+        error = error if isinstance(error, dict) else {}
+        message = error.get("message")
+        invalid_messages = {
+            "api key not valid. please pass a valid api key.",
+            "api key not valid", "invalid api key", "invalid api key.",
+        }
+        explicit = isinstance(message, str) and message.strip().casefold() in invalid_messages
+        details = error.get("details")
+        evidence = _KeyEvidence.ABSENT
+        reported = False
+        if "details" in error and not isinstance(details, list):
+            evidence = _KeyEvidence.AMBIGUOUS_OR_CONTRADICTORY
+        elif details:
+            consistent = True
+            for item in details:
+                if not isinstance(item, dict):
+                    consistent = False
+                    continue
+                kind = item.get("@type")
+                invalid = item.get("reason") == "API_KEY_INVALID"
+                reported |= invalid
+                if kind == "type.googleapis.com/google.rpc.ErrorInfo":
+                    metadata = item.get("metadata", {})
+                    consistent &= (
+                        invalid and isinstance(item.get("domain", ""), str)
+                        and isinstance(metadata, dict)
+                        and all(isinstance(k, str) and isinstance(v, str) for k, v in metadata.items())
+                    )
+                elif "reason" in item:
+                    consistent = False
+                elif kind == "type.googleapis.com/google.rpc.LocalizedMessage":
+                    locale, text = item.get("locale"), item.get("message")
+                    consistent &= (
+                        isinstance(locale, str) and _LOCALE.fullmatch(locale) is not None
+                        and isinstance(text, str) and text.strip().casefold() in invalid_messages
+                    )
+                elif kind == "type.googleapis.com/google.rpc.Help":
+                    links = item.get("links")
+                    consistent &= (
+                        isinstance(links, list) and bool(links)
+                        and all(
+                            isinstance(link, dict) and _valid_help_url(link.get("url"))
+                            and isinstance(link.get("description", ""), str)
+                            for link in links
+                        )
+                    )
+                else:
+                    consistent = False
+            if not consistent or not reported:
+                evidence = _KeyEvidence.AMBIGUOUS_OR_CONTRADICTORY
+            elif reported:
+                evidence = _KeyEvidence.CONFIRMED_INVALID
+        confirmed = evidence is _KeyEvidence.CONFIRMED_INVALID or (
+            evidence is _KeyEvidence.ABSENT and explicit
         )
+        return confirmed or reported or "api key" in extract_error_message(resp).lower(), confirmed
+
+    @staticmethod
+    def _resource_denial(resp: httpx.Response) -> bool:
+        try:
+            body = resp.json()
+        except ValueError:
+            return False
+        error = body.get("error") if isinstance(body, dict) else None
+        details = error.get("details") if isinstance(error, dict) else None
+        return isinstance(details, list) and bool(details) and all(
+            isinstance(item, dict)
+            and item.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo"
+            and item.get("reason") == "IAM_PERMISSION_DENIED"
+            for item in details
+        )
+
+    async def _check_response(self, lease, resp: httpx.Response):
+        if resp.status_code not in (400, 403):
+            return await super()._check_response(lease, resp)
+        try:
+            await resp.aread()
+        except httpx.RequestError:
+            if resp.status_code != 403:
+                raise
+            # A permission denial is definitive even if its cause is unreadable.
+            err = self._to_error(resp)
+            err.failure_scope = "unconfirmed"
+            raise err from None
+        auth_error, invalid = self._key_error(resp)
+        if invalid:
+            await lease.mark_invalid()
+        if auth_error or resp.status_code == 403:
+            # An access denial is not evidence that other models are down.
+            scope = "credential" if invalid else "provider"
+            if resp.status_code == 403 and not invalid:
+                scope = "resource" if not auth_error and self._resource_denial(resp) else "unconfirmed"
+            raise ProviderError(
+                502, "provider_auth_error", "Provider authentication failed",
+                False, self.name, resp.status_code, failure_scope=scope,
+            )
+        raise self._to_error(resp)
 
     async def chat(
         self,
         req: ChatCompletionRequest,
     ) -> ChatCompletionResponse:
 
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500,
                 "missing_api_key",
@@ -430,20 +550,12 @@ class GeminiProvider(Provider):
         )
 
         try:
-            resp = await self.client.post(
-                url,
-                json=payload,
-                headers=self._headers(),
-            )
-
+            resp = await self._post(url, payload)
         except httpx.RequestError as e:
             raise error_from_httpx(
                 self.name,
                 e,
-            ) from e
-
-        if resp.status_code != 200:
-            raise self._to_error(resp)
+            ) from None
 
         try:
             return parse_response(
@@ -455,7 +567,7 @@ class GeminiProvider(Provider):
             # Preserve existing normalized provider errors.
             raise
 
-        except ValueError as e:
+        except ValueError:
             # Includes Pydantic validation errors and malformed JSON.
             raise ProviderError(
                 502,
@@ -463,7 +575,7 @@ class GeminiProvider(Provider):
                 "Gemini returned an invalid completion response",
                 False,
                 provider=self.name,
-            ) from e
+            ) from None
 
     async def stream(
         self,
@@ -471,7 +583,7 @@ class GeminiProvider(Provider):
     ):
         """Yield OpenAI-format chunks from Gemini's SSE stream."""
 
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500,
                 "missing_api_key",
@@ -524,20 +636,18 @@ class GeminiProvider(Provider):
         latest_usage: Usage | None = None
 
         try:
-            async with self.client.stream(
+            async with self._lease() as lease, self.client.stream(
                 "POST",
                 url,
                 params={"alt": "sse"},
                 json=payload,
-                headers=self._headers(),
+                headers=self._headers(lease.key.secret),
                 timeout=make_timeout(
                     settings.provider_stream_read_timeout
                 ),
             ) as resp:
 
-                if resp.status_code != 200:
-                    await resp.aread()
-                    raise self._to_error(resp)
+                await self._check_response(lease, resp)
 
                 lines = iter_response_lines(resp)
 
@@ -583,7 +693,7 @@ class GeminiProvider(Provider):
                                 raise ProviderError(
                                     400,
                                     "content_blocked",
-                                    f"Prompt blocked by provider: {block}",
+                                    "Prompt blocked by provider",
                                     False,
                                     self.name,
                                 )
@@ -676,30 +786,13 @@ class GeminiProvider(Provider):
             raise error_from_httpx(
                 self.name,
                 e,
-            ) from e
+            ) from None
 
-        except ValueError as e:
+        except ValueError:
             raise ProviderError(
                 502,
                 "invalid_stream_data",
                 "Unreadable stream data",
                 False,
                 self.name,
-            ) from e
-
-    async def health(self) -> bool:
-        try:
-            resp = await self.client.get(
-                f"{self.base_url}/models",
-                params={"pageSize": 1},
-                headers=self._headers(),
-                timeout=5.0,
-            )
-
-            return resp.status_code == 200
-
-        except httpx.RequestError:
-            return False
-
-    async def aclose(self) -> None:
-        await self.client.aclose()
+            ) from None

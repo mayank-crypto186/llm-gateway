@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 
@@ -5,11 +6,11 @@ import httpx
 from pydantic import ValidationError
 
 from app.config import settings
+from app.provider_keys import KeyLease, KeyPool
+from app.providers.pooled import PooledProvider
 from app.providers.base import (
-    Provider,
     ProviderError,
     error_from_httpx,
-    error_from_response,
     iter_response_lines,
     make_timeout,
 )
@@ -20,6 +21,18 @@ from app.schemas import (
     Usage,
 )
 from app.tokens import provider_usage_reported
+
+
+def _cancellation_count() -> int:
+    task = asyncio.current_task()
+    return task.cancelling() if task is not None else 0
+
+
+def _restore_cancellation(before: int) -> None:
+    # Transport cleanup can replace CancelledError. Only a new request on
+    # this task counts, not a cancelled child or an earlier handled cancel.
+    if _cancellation_count() > before:
+        raise asyncio.CancelledError from None
 
 
 def _stream_chunk(data: str) -> ChatCompletionChunk:
@@ -51,7 +64,7 @@ def _stream_chunk(data: str) -> ChatCompletionChunk:
     return chunk
 
 
-class GroqProvider(Provider):
+class GroqProvider(PooledProvider):
     name = "groq"
 
     def __init__(
@@ -59,20 +72,57 @@ class GroqProvider(Provider):
         api_key: str | None = None,
         base_url: str | None = None,
         client: httpx.AsyncClient | None = None,
+        *, key_pool: KeyPool | None = None,
     ):
-        self.api_key = api_key or settings.groq_api_key
+        super().__init__(api_key, key_pool)
         self.base_url = (base_url or settings.groq_base_url).rstrip("/")
         # One shared client = connection reuse. Timeouts come from settings.
         self.client = client or httpx.AsyncClient(timeout=make_timeout())
 
-    def _headers(self) -> dict:
+    def _headers(self, secret: str) -> dict:
         return {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
         }
 
+    async def _check_response(self, lease: KeyLease, resp: httpx.Response) -> None:
+        if resp.status_code != 403:
+            return await super()._check_response(lease, resp)
+
+        # Groq documents model blocks at /docs/model-permissions. A 403
+        # alone establishes neither invalid credentials nor a provider outage.
+        err = self._to_error(resp)
+        err.failure_scope = "unconfirmed"
+        before = _cancellation_count()
+        try:
+            if resp.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+                raise err
+            await resp.aread()
+        except (ConnectionResetError, httpx.RequestError):
+            _restore_cancellation(before)
+            raise err from None
+        finally:
+            # HTTPX marks the response closed before awaiting transport cleanup.
+            # Close here so context exit cannot replace a known 403 or cancellation.
+            try:
+                closing = _cancellation_count()
+                await resp.aclose()
+            except (httpx.HTTPError, ConnectionResetError):
+                _restore_cancellation(closing)
+                logging.getLogger(__name__).warning("Groq 403 response cleanup failed")
+
+        try:
+            body = resp.json()
+        except (ValueError, RecursionError):
+            raise err from None
+        detail = body.get("error") if isinstance(body, dict) else None
+        if (isinstance(detail, dict) and detail.get("type") == "permissions_error"
+                and detail.get("code") in ("model_permission_blocked_org", "model_permission_blocked_project")):
+            err.failure_scope = "resource"
+        raise err
+
     async def chat(self, req: ChatCompletionRequest) -> ChatCompletionResponse:
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500, "missing_api_key", "GROQ_API_KEY is not set", False, self.name
             )
@@ -80,34 +130,30 @@ class GroqProvider(Provider):
         payload = req.model_dump(exclude_none=True)
         payload["stream"] = False
 
+        before = _cancellation_count()
         try:
-            resp = await self.client.post(
-                f"{self.base_url}/chat/completions",
-                json=payload,
-                headers=self._headers(),
-            )
+            resp = await self._post(f"{self.base_url}/chat/completions", payload)
+        except ConnectionResetError:
+            _restore_cancellation(before)
+            raise error_from_httpx(self.name, httpx.ReadError("Connection reset")) from None
         except httpx.RequestError as e:
-            raise error_from_httpx(self.name, e) from e
+            _restore_cancellation(before)
+            raise error_from_httpx(self.name, e) from None
 
-        if resp.status_code != 200:
-            raise error_from_response(self.name, resp)
-
-        # OpenAI-compatible providers already return the OpenAI format;
-        # extra fields are ignored by the Pydantic model.
         try:
             return ChatCompletionResponse.model_validate(resp.json())
-        except (ValidationError, ValueError) as exc:
+        except (ValidationError, ValueError):
             raise ProviderError(
                 502,
                 "provider_error",
                 "Groq returned an invalid completion response",
                 False,
                 provider=self.name,
-            ) from exc
+            ) from None
 
     async def stream(self, req: ChatCompletionRequest):
         """Yield OpenAI-format chunks from an OpenAI-compatible streaming API."""
-        if not self.api_key:
+        if self.key_pool is None:
             raise ProviderError(
                 500, "missing_api_key", "GROQ_API_KEY is not set", False, self.name
             )
@@ -115,19 +161,18 @@ class GroqProvider(Provider):
         payload = req.model_dump(exclude_none=True)
         payload["stream"] = True
 
+        before = _cancellation_count()
         try:
             # `async with` guarantees the upstream connection is closed when
             # this generator finishes, fails, or is closed by a disconnect.
-            async with self.client.stream(
+            async with self._lease() as lease, self.client.stream(
                 "POST",
                 f"{self.base_url}/chat/completions",
                 json=payload,
-                headers=self._headers(),
+                headers=self._headers(lease.key.secret),
                 timeout=make_timeout(settings.provider_stream_read_timeout),
             ) as resp:
-                if resp.status_code != 200:
-                    await resp.aread()  # body is needed to build the error
-                    raise error_from_response(self.name, resp)
+                await self._check_response(lease, resp)
 
                 done = False
                 lines = iter_response_lines(resp)
@@ -141,6 +186,8 @@ class GroqProvider(Provider):
                             done = True
                             break
                         yield _stream_chunk(data)
+                        # The consumer after prefetch may run in a different task.
+                        before = _cancellation_count()
                 finally:
                     await lines.aclose()
 
@@ -152,25 +199,17 @@ class GroqProvider(Provider):
                         False,
                         self.name,
                     )
+        except ConnectionResetError:
+            _restore_cancellation(before)
+            raise error_from_httpx(self.name, httpx.ReadError("Connection reset")) from None
         except httpx.RequestError as e:
-            raise error_from_httpx(self.name, e) from e
-        except ValueError as e:
+            _restore_cancellation(before)
+            raise error_from_httpx(self.name, e) from None
+        except ValueError:
             raise ProviderError(
                 502,
                 "invalid_stream_data",
                 "Unreadable stream data",
                 False,
                 self.name,
-            ) from e
-
-    async def health(self) -> bool:
-        try:
-            resp = await self.client.get(
-                f"{self.base_url}/models", headers=self._headers(), timeout=5.0
-            )
-            return resp.status_code == 200
-        except httpx.RequestError:
-            return False
-
-    async def aclose(self) -> None:
-        await self.client.aclose()
+            ) from None

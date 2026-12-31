@@ -54,6 +54,7 @@ class HealthThresholds:
 class _ProviderStats:
     def __init__(self):
         self.window = deque(maxlen=500)
+        self.pool_wait = None
         self.total_calls = 0
         self.consecutive_failures = 0
         self.last_success_at = None
@@ -154,6 +155,10 @@ class HealthTracker:
 
         except ProviderError as exc:
             latency_ms = (time.perf_counter() - start) * 1000
+            # Never restart a timer on delivery or clear it on a stale success.
+            # All attempts for this provider share the same live pool view.
+            if exc.pool_wait is not None:
+                self._get(provider).pool_wait = exc.pool_wait
             if exc.counts_against_provider:
                 self.record_failure(provider, exc.code, latency_ms)
             elif exc.upstream_status is not None:
@@ -248,6 +253,9 @@ class HealthTracker:
 
         else:
             status = "healthy"
+
+        if status != "down" and stats.pool_wait is not None and stats.pool_wait() > 0:
+            status = "degraded"
 
         return {
             "provider": provider,
