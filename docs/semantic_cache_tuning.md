@@ -105,8 +105,11 @@ exited 1 because no threshold met 98% precision. It did not score TEST.
 No real embedding model was evaluated in this run.
 
 The [gateway demo](WEEK4_DAY7_REPORT.md) checked exact matching only.
-Changing “password” to “passcode” produced a MISS. This single example
-cannot establish semantic precision. Keep `SEMANTIC_CACHE_ENABLED=false`.
+Changing “password” to “passcode” produced a MISS in both rotation cases.
+The repeated prompt returned `X-Gateway-Cache-Match: exact`. Passing pgvector
+storage tests establishes no model precision. No evaluated candidate met
+the 98% requirement. Keep `SEMANTIC_CACHE_ENABLED=false` and reserve TEST
+for a fixed threshold selected on DEV.
 
 ## Historical DEV results
 

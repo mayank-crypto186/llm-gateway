@@ -194,12 +194,11 @@ async def test_slow_provider_times_out_then_retry_succeeds(
         hang_seconds=1.5,
     )
 
-    start = time.perf_counter()
-
+    # Measure the request including all retries, excluding client construction.
     async with gateway(timeout=0.2) as client:
+        start = time.perf_counter()
         r = await client.post(URL, json=REQ)
-
-    elapsed = time.perf_counter() - start
+        elapsed = time.perf_counter() - start
 
     assert r.status_code == 200
     assert fake_provider.calls == 2
@@ -215,14 +214,13 @@ async def test_all_attempts_timing_out_returns_504_quickly(
         hang_seconds=1.5,
     )
 
-    start = time.perf_counter()
-
     async with gateway(max_attempts=3, timeout=0.2) as client:
+        start = time.perf_counter()
         r = await client.post(URL, json=REQ)
-
-    elapsed = time.perf_counter() - start
+        elapsed = time.perf_counter() - start
 
     assert r.status_code == 504
+    assert fake_provider.calls == 3
     assert elapsed < 1.5
 
 

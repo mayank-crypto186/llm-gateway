@@ -523,10 +523,12 @@ The test sends four requests through the gateway using synthetic customer
 keys, an in-memory cache and a fake Groq-compatible ASGI service. The observed
 `X-Gateway-Cache` values were `MISS → HIT → MISS → MISS` for the original
 prompt, its repeat, a one-word change and the original under a second key.
-Only the three misses reached the fake provider, using slots 1, 2 and 1.
+Only the three misses reached the fake provider. The round-robin case used
+slots 1, 2 and 1. In the throttled case slot 1 returned HTTP 429 on the first
+attempt, slot 2 completed the retry, and both subsequent misses used slot 2.
 The hit reported `X-Gateway-Cache-Match: exact` and zero cost.
-See the [Day 7 report](docs/WEEK4_DAY7_REPORT.md) for the evidence and
-the distinction between captured usage records and database persistence.
+See the [Day 7 report](docs/WEEK4_DAY7_REPORT.md) for headers and a separate
+PostgreSQL verification of the four usage records.
 
 ### Experimental semantic cache (Week 4 Day 3)
 
