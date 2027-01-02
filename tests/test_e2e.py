@@ -11,6 +11,9 @@ import pytest_asyncio
 import respx
 
 from app.config import settings
+from app.provider_keys import KeyPool, load_provider_keys
+from app.security import hash_api_key
+from tools.fake_provider.main import create_app as fake_provider_app
 from app.main import app, require_api_key
 from app.providers.gemini import GeminiProvider
 from app.providers.groq import GroqProvider
@@ -1717,6 +1720,69 @@ def use_cache(clock=None, **overrides) -> FakeRedis:
 
 def cacheable(text="hi", model="gemini-e2e"):
     return {"model": model, "messages": messages(text), "temperature": 0}
+
+
+@pytest.mark.parametrize("throttled", [False, True], ids=["round-robin", "429"])
+async def test_exact_cache_rotation_demo(fake_pool, monkeypatch, throttled):
+    """Run with pytest -s for a credential-free cache and rotation trace."""
+    for i, customer in enumerate(("A", "B"), 1):
+        fake_pool.add_key(customer)
+        fake_pool.rows[hash_api_key(customer)]["id"] = f"00000000-0000-4000-8000-{i:012d}"
+    calls = []
+
+    async def observe(response):
+        auth = response.request.headers["authorization"]
+        calls.append(({"Bearer demo-one": 1, "Bearer demo-two": 2}[auth], response.status_code))
+
+    fake = fake_provider_app()
+    if throttled:
+        fake.state.fake_provider.behavior.script = ["429", "ok"]
+        fake.state.fake_provider.behavior.retry_after = 60
+    monkeypatch.setattr(settings, "retry_max_retries", 1)
+    pool = KeyPool("groq", load_provider_keys("groq", "demo-one,demo-two"),
+                   strategy="round_robin", clock=lambda: 100.0)
+    # Keep the real authentication dependency. Only the database lookup is fake.
+    async with make_client(authenticated=False) as gateway:
+        monkeypatch.setattr(app.state, "db_pool", fake_pool, raising=False)
+        monkeypatch.setattr(app.state, "semantic", None, raising=False)
+        use_cache(clock=lambda: 100.0)
+        await app.state.providers["groq"].aclose()
+        app.state.providers["groq"] = GroqProvider(
+            base_url="http://fake/v1", key_pool=pool,
+            client=httpx.AsyncClient(transport=httpx.ASGITransport(app=fake),
+                                     event_hooks={"response": [observe]}),
+        )
+        prompt = "How do I reset my password?"
+        first = [(1, 429), (2, 200)] if throttled else [(1, 200)]
+        for customer, text, expected, attempts in [
+            ("A", prompt, "MISS", first),
+            ("A", prompt, "HIT", []),
+            ("A", "How do I reset my passcode?", "MISS", [(2, 200)]),
+            ("B", prompt, "MISS", [(2 if throttled else 1, 200)]),
+        ]:
+            before = len(calls)
+            response = await gateway.post(CHAT, json=cacheable(text, "llama-e2e"),
+                                          headers={"Authorization": f"Bearer {customer}"})
+            assert response.status_code == 200
+            status = response.headers["x-gateway-cache"]
+            record = logged()[-1]
+            assert status == expected and calls[before:] == attempts
+            assert response.headers["x-gateway-cache-ttl"] == "60"
+            match = response.headers.get("x-gateway-cache-match")
+            assert record.key_id == fake_pool.rows[hash_api_key(customer)]["id"]
+            assert record.cache_hit == (status == "HIT")
+            assert record.cost_usd == Decimal(response.headers["x-gateway-cost-usd"])
+            if record.cache_hit:
+                assert match == "exact"
+                assert record.cost_usd == 0
+            else:
+                assert match is None
+                assert record.cost_usd > 0
+            print(customer, text, "X-Gateway-Cache:", status, "match:", match,
+                  "TTL:", response.headers["x-gateway-cache-ttl"],
+                  "cost:", response.headers["x-gateway-cost-usd"], "attempts:", calls[before:])
+        assert len(logged()) == 4
+        assert pool.stats()["groq-1"]["rate_limited"] == int(throttled)
 
 
 @pytest.mark.asyncio
