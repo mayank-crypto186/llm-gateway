@@ -1,8 +1,9 @@
 # Week 4 Day 7 release readiness
 
-Reviewed on 2027-01-02 against `43f1d3a` (through PR #54).
-**PostgreSQL and pgvector verified on the dedicated disposable service.**
-Full-stack Compose startup remains unverified. Semantic reuse remains disabled.
+**Full-stack clean-clone verification passed** on 2027-01-02 at
+`e63ef7a55ee22c21616a8bc3c1e4ff0b041886e4` (PR #55, based on `43f1d3a`).
+Semantic reuse remains disabled. The [Compose run](#clean-clone-compose-verification)
+used fresh storage and explicit migrations.
 
 ## Integration audit
 
@@ -13,7 +14,7 @@ Full-stack Compose startup remains unverified. Semantic reuse remains disabled.
 | Experimental storage and hook (#46, #49) | Startup leaves the semantic backend detached. Corrected README purge scope to include pointer cleanup when a test backend is attached. |
 | Routing and pooling (#53, #54) | The suite covers tier separation and fallback exclusions. The demo uses a direct model to isolate rotation from routing. |
 
-## Reproduce the demo
+## Reproduce the in-process demo
 
 Run from the repository root with development dependencies:
 
@@ -87,16 +88,7 @@ covered all 49 skips, for 2,372 distinct passing cases across both runs.
 Both demo variants passed. Pyflakes on the changed tests, in-memory
 compilation of 119 Python files and Git whitespace checks passed.
 
-## Database and Compose
-
-The clean local clone had no `.env`. A temporary Compose override rendered
-with project `gwday7-9bdc2b71d64e`, internal networking, no published ports,
-project-scoped volumes and synthetic provider endpoints. The initial engine
-HTTP 500 prevented Compose startup. After Docker recovered, only the
-authorized existing database container was started. The full Compose stack
-was not launched. No existing volume was reset.
-
-### Recovery evidence
+## Earlier database-backed regression
 
 - `gateway-week4-day3-semantic-test`, PostgreSQL 16.16, pgvector 1.0.0,
   port 55482. The public schema had no application tables. Running
@@ -110,3 +102,86 @@ was not launched. No existing volume was reset.
   tests/test_semantic_cache.py` returned 133 passed, zero skipped and one
   warning. This includes 84 offline cases and all 49 database cases
   (admin round-trip, legacy routing upgrade and 47 pgvector cases).
+
+## Clean-clone Compose verification
+
+The final run used a fresh GitHub clone without a local `.env`, Docker Engine
+27.4.0 and Compose 2.31.0. Project `w4d7-0a5f6851a4` combined
+`docker-compose.yml` and `docker-compose.fake.yml` with a temporary override.
+It removed fixed container names and host ports, used synthetic credentials
+and sent both adapters to the fake provider. The internal network
+`w4d7-0a5f6851a4_default` and volumes `w4d7-0a5f6851a4_pgdata` and
+`w4d7-0a5f6851a4_redisdata` were newly created. No existing volume was used.
+
+### Deployment order and schema
+
+1. Start PostgreSQL, Redis and the fake provider. The base Compose file
+   mounts only `db/init.sql` for first boot on an empty data directory.
+   **Compose does not automatically run the numbered migrations.** The
+   override used `pgvector/pgvector:pg16` in place of `postgres:16-alpine`
+   to supply the extension required by 003. PostgreSQL 16.16 reported
+   pgcrypto 1.3 and an empty `api_keys` table. Redis returned `PONG` and
+   `DBSIZE` returned 0.
+2. Run the migrations from the clone in PowerShell. Here `$pg.Id` was the
+   inspected container ID after checking project labels and volume ownership.
+   Each file ran in its own transaction with error stopping.
+
+   ```powershell
+   foreach ($file in '002_monthly_budget.sql', '003_semantic_cache.sql') {
+       Get-Content -Raw -Encoding UTF8 "db/migrations/$file" |
+           docker exec -i $pg.Id psql -X -v ON_ERROR_STOP=1 -1 -U day7 -d day7 -At -f -
+       if ($LASTEXITCODE) { throw "Migration failed: $file" }
+   }
+   ```
+
+   Migration 002 completed with an existing-column notice because initialization
+   already created `monthly_budget_usd`. The catalog confirmed `NUMERIC(12,4)`.
+   Migration 003 installed pgvector 1.0.0 and created `semantic_cache`.
+   Catalog checks confirmed `embedding vector(384)`, `semantic_cache_pkey`,
+   `idx_semantic_cache_identity` (unique namespace, scope and prompt hash),
+   `idx_semantic_cache_lookup` and `idx_semantic_cache_expiry`.
+   Optional `003b_semantic_cache_hnsw.sql` was **not applied**.
+3. Start the gateway with Compose and wait for health checks. Docker reported
+   `w4d7-0a5f6851a4-app-1`, `w4d7-0a5f6851a4-postgres-1`,
+   `w4d7-0a5f6851a4-redis-1` and `w4d7-0a5f6851a4-fake-provider-1` healthy.
+   PostgreSQL accepted connections and `GET /health` returned HTTP 200
+   with `{"status":"ok"}`.
+
+### Live gateway results
+
+Six checks passed against the running stack. Four HTTP 200 requests used
+`openai/gpt-oss-20b` at temperature zero. The fake provider recorded the
+credential slot and status of each attempt. Costs use the gateway price
+table rather than the in-process demo's fixture prices.
+
+| Customer and prompt | X-Gateway-Cache | X-Gateway-Cache-Match | X-Gateway-Cost-USD | X-Gateway-Cache-Ttl | Provider attempts |
+| --- | --- | --- | ---: | ---: | --- |
+| A, password | MISS | absent | 0.0000028200 | 3600 | Slot 1 HTTP 429, then slot 2 HTTP 200 |
+| A, password repeated | HIT | exact | 0.0000000000 | 3600 | None |
+| A, passcode | MISS | absent | 0.0000028200 | 3600 | Slot 2 HTTP 200 |
+| B, original password prompt | MISS | absent | 0.0000028200 | 3600 | Slot 2 HTTP 200 |
+
+After the asynchronous writer flushed, all four distinct request IDs in
+`usage_logs` matched the expected customer, cache flag, cost, status
+(`ok`), provider and model. One free exact hit and three misses totaled
+USD 0.0000084600. `semantic_cache_enabled=False` was verified, no semantic
+response header appeared and the semantic table had zero rows.
+
+### Selected Docker tests
+
+The test image collected 2,372 cases. Only the following selection ran in
+`w4d7-0a5f6851a4-tests-1` on the internal network:
+
+```sh
+python -B -m pytest -p no:cacheprovider -q --tb=short tests/test_admin_db.py tests/test_routing_db.py tests/test_e2e.py tests/test_retries.py
+```
+
+**149 passed, 0 failed, 0 skipped, 3 deprecation warnings in 10.74 s.**
+The two database tests used the fresh Compose PostgreSQL service. The E2E
+and retry suites used their existing doubles. The six live checks above
+were separate. The earlier 2,372 distinct passes include these selected
+tests. The full suite was not rerun during Compose verification.
+
+After ownership checks, cleanup removed only this run's five containers,
+five image tags, network, two volumes and temporary clone. No matching
+project resources remained. The pre-existing database container stayed up.
