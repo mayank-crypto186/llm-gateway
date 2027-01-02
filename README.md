@@ -469,7 +469,9 @@ curl -X POST http://localhost:8000/admin/cache/purge \
 Purge is best-effort during concurrent cache writes. Entries
 created or recreated while scanning may remain after the operation.
 
-Only keys matching `cache:exact:*` are removed.
+Redis deletion is limited to `cache:exact:*`. If an experimental semantic
+backend is attached, the endpoint also purges its pointers. Production
+startup leaves that backend detached.
 
 The endpoint returns HTTP 401 without valid admin authentication,
 HTTP 409 when caching is disabled, and HTTP 503 when cache
@@ -508,6 +510,23 @@ and a cooldown period. Full gateway availability during Redis
 outages is not guaranteed.
 
 Semantic caching is not enabled by this implementation.
+
+### Reproduce the Week 4 exact-cache demo
+
+From the repository root with development dependencies installed, run:
+
+```powershell
+python -m pytest -q -s tests/test_e2e.py::test_exact_cache_rotation_demo
+```
+
+The test sends four requests through the gateway using synthetic customer
+keys, an in-memory cache and a fake Groq-compatible ASGI service. The observed
+`X-Gateway-Cache` values were `MISS → HIT → MISS → MISS` for the original
+prompt, its repeat, a one-word change and the original under a second key.
+Only the three misses reached the fake provider, using slots 1, 2 and 1.
+The hit reported `X-Gateway-Cache-Match: exact` and zero cost.
+See the [Day 7 report](docs/WEEK4_DAY7_REPORT.md) for the evidence and
+the distinction between captured usage records and database persistence.
 
 ### Experimental semantic cache (Week 4 Day 3)
 

@@ -96,6 +96,18 @@ at least 268 negatives. TEST has only 24 negatives and 20 positives.
 Even a perfect observed result is insufficient. Any displayed settings are
 offline candidates only and must not be deployed.
 
+## Day 7 offline check
+
+Running `python -m scripts.tune_threshold --models hashing --out hashing-day7.md`
+on 121 DEV pairs gave 66.67% maximum precision at positive recall for
+512-dimensional hashing. Local p50/p95 were 0.039/0.105 ms. The command
+exited 1 because no threshold met 98% precision. It did not score TEST.
+No real embedding model was evaluated in this run.
+
+The [gateway demo](WEEK4_DAY7_REPORT.md) checked exact matching only.
+Changing “password” to “passcode” produced a MISS. This single example
+cannot establish semantic precision. Keep `SEMANTIC_CACHE_ENABLED=false`.
+
 ## Historical DEV results
 
 Before this consolidation, PR #50 recorded maximum positive-recall precision
